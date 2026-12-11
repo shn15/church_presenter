@@ -38,6 +38,7 @@ import {
   getItemAccount,
   setItemAccount
 } from "../lib/accountManager";
+import { hasNodeBackend } from "../lib/backendEnv";
 
 export default function Gateway() {
   const navigate = useNavigate();
@@ -86,20 +87,22 @@ export default function Gateway() {
     const curr = getActiveAccount();
     setActiveAccountState(curr);
 
-    fetch("/api/accounts")
-      .then((res) => {
-        const ct = res.headers.get("content-type") || "";
-        return res.ok && ct.includes("application/json") ? res.json() : [];
-      })
-      .then((data) => {
-        if (Array.isArray(data) && data.length > 0) {
-          setAccounts(data);
-          saveAccounts(data);
-          const updatedActive = data.find((a) => a.id === curr.id) || data[0];
-          setActiveAccountState(updatedActive);
-        }
-      })
-      .catch(() => {});
+    if (hasNodeBackend()) {
+      fetch("/api/accounts")
+        .then((res) => {
+          const ct = res.headers.get("content-type") || "";
+          return res.ok && ct.includes("application/json") ? res.json() : [];
+        })
+        .then((data) => {
+          if (Array.isArray(data) && data.length > 0) {
+            setAccounts(data);
+            saveAccounts(data);
+            const updatedActive = data.find((a) => a.id === curr.id) || data[0];
+            setActiveAccountState(updatedActive);
+          }
+        })
+        .catch(() => {});
+    }
 
     const onThemeChange = (e: Event) => {
       const next = (e as CustomEvent<UiTheme>).detail;

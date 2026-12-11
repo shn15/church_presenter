@@ -8,7 +8,7 @@
   "theme_color": "#2563eb",
   "icons": [
     {
-      "src": "/src/assets/images/Logo_2.jpeg",
+      "src": "/logo.jpeg",
       "sizes": "512x512",
       "type": "image/jpeg",
       "purpose": "any maskable"
@@ -22,7 +22,7 @@
       },
       "icons": [
         {
-          "src": "/src/assets/images/Logo_2.jpeg",
+          "src": "/logo.jpeg",
           "sizes": "512x512",
           "type": "image/jpeg"
         }

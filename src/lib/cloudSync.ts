@@ -30,6 +30,7 @@ export interface SyncedSettings {
 const MQTT_BROKERS = [
   "wss://broker.emqx.io:8884/mqtt",
   "wss://broker.hivemq.com:8884/mqtt",
+  "wss://test.mosquitto.org:8081/mqtt",
 ];
 
 function hashString(str: string): string {
@@ -149,6 +150,8 @@ export class CloudSyncClient {
     }
   >();
   private peerConnections = new Map<string, RTCPeerConnection>();
+  private fallbackTimer: number | null = null;
+  private onlineListener: (() => void) | null = null;
 
   constructor(
     roomId: string,
@@ -159,6 +162,14 @@ export class CloudSyncClient {
     this.isOperatorMode = isOperatorMode;
     this.callbacks = callbacks;
     this.clientId = `u_${Math.random().toString(36).slice(2, 9)}`;
+    if (typeof window !== "undefined") {
+      this.onlineListener = () => {
+        if (!this.destroyed && (!this.client || !this.client.connected)) {
+          this.connect();
+        }
+      };
+      window.addEventListener("online", this.onlineListener);
+    }
     this.connect();
   }
 
@@ -168,14 +179,28 @@ export class CloudSyncClient {
 
   private connect() {
     if (this.destroyed || typeof window === "undefined") return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      return;
+    }
+    if (this.fallbackTimer !== null) {
+      window.clearTimeout(this.fallbackTimer);
+      this.fallbackTimer = null;
+    }
+    if (this.client) {
+      try {
+        this.client.end(true);
+      } catch {}
+      this.client = null;
+    }
+
     const brokerUrl = MQTT_BROKERS[this.brokerIndex % MQTT_BROKERS.length];
 
     try {
       const client = mqtt.connect(brokerUrl, {
         clientId: `${this.clientId}_${Date.now().toString(36)}`,
         clean: true,
-        reconnectPeriod: 4000,
-        connectTimeout: 8000,
+        reconnectPeriod: 5000,
+        connectTimeout: 9500,
         keepalive: 20,
         ...(this.isOperatorMode
           ? {
@@ -196,18 +221,25 @@ export class CloudSyncClient {
 
       this.client = client;
 
-      const fallbackTimer = window.setTimeout(() => {
+      this.fallbackTimer = window.setTimeout(() => {
+        this.fallbackTimer = null;
         if (!client.connected && !this.destroyed) {
+          if (typeof navigator !== "undefined" && navigator.onLine === false) {
+            return;
+          }
           try {
             client.end(true);
           } catch {}
           this.brokerIndex += 1;
           this.connect();
         }
-      }, 6500);
+      }, 10000);
 
       client.on("connect", () => {
-        window.clearTimeout(fallbackTimer);
+        if (this.fallbackTimer !== null) {
+          window.clearTimeout(this.fallbackTimer);
+          this.fallbackTimer = null;
+        }
         const topics = [
           `${this.prefix}/slide`,
           `${this.prefix}/shift`,
@@ -245,7 +277,7 @@ export class CloudSyncClient {
       });
 
       client.on("error", () => {
-        // Fallback handled automatically by reconnectPeriod / timeout
+        // Fallback handled automatically by reconnectPeriod / fallbackTimer
       });
     } catch {
       this.brokerIndex += 1;
@@ -731,6 +763,14 @@ export class CloudSyncClient {
       } catch {}
     }
     this.destroyed = true;
+    if (this.fallbackTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(this.fallbackTimer);
+      this.fallbackTimer = null;
+    }
+    if (this.onlineListener && typeof window !== "undefined") {
+      window.removeEventListener("online", this.onlineListener);
+      this.onlineListener = null;
+    }
     for (const pc of this.peerConnections.values()) {
       try {
         pc.close();

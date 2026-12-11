@@ -116,6 +116,7 @@ import {
   savePersistentBackgrounds,
   getPersistentBackgrounds,
 } from "../../lib/appStorage";
+import { hasNodeBackend } from "../../lib/backendEnv";
 
 const isLightBg = (bg: string | undefined): boolean => {
   if (!bg) return false; // Default background is black (dark)
@@ -834,11 +835,7 @@ export default function OperatorDashboard() {
 
       // Try saving directly into the dedicated `/public/backgrounds/` folder on server first
       let serverUrls: string[] = [];
-      if (
-        typeof window !== "undefined" &&
-        !window.location.hostname.endsWith(".vercel.app") &&
-        !window.location.hostname.endsWith(".github.io")
-      ) {
+      if (hasNodeBackend()) {
         try {
           const formData = new FormData();
           files.forEach((f) => formData.append("files", f));
@@ -3004,63 +3001,65 @@ export default function OperatorDashboard() {
       }
 
       // 2. Fetch backend if available (guard content-type against SPA index.html rewrites)
-      try {
-        const resSongs = await fetch(`/api/custom-songs?accountId=${currentAccountId}`);
-        const ctSongs = resSongs.headers.get("content-type") || "";
-        if (resSongs.ok && ctSongs.includes("application/json")) {
-          const songs = await resSongs.json();
-          if (Array.isArray(songs) && songs.length > 0) {
-            const normalizedServer = songs.map((s) => ensureSongTitleAndVerseSlides(s));
-            setLibrarySongs((prev) => {
-              const serverTitles = new Set(
-                normalizedServer.map((s) => s.title.toLowerCase()),
-              );
-              const uniqueLocal = prev.filter((s) => {
-                if (!s || !s.title) return false;
-                return (
-                  !serverTitles.has(s.title.toLowerCase()) &&
-                  !s.id.startsWith("mock-")
+      if (hasNodeBackend()) {
+        try {
+          const resSongs = await fetch(`/api/custom-songs?accountId=${currentAccountId}`);
+          const ctSongs = resSongs.headers.get("content-type") || "";
+          if (resSongs.ok && ctSongs.includes("application/json")) {
+            const songs = await resSongs.json();
+            if (Array.isArray(songs) && songs.length > 0) {
+              const normalizedServer = songs.map((s) => ensureSongTitleAndVerseSlides(s));
+              setLibrarySongs((prev) => {
+                const serverTitles = new Set(
+                  normalizedServer.map((s) => s.title.toLowerCase()),
                 );
+                const uniqueLocal = prev.filter((s) => {
+                  if (!s || !s.title) return false;
+                  return (
+                    !serverTitles.has(s.title.toLowerCase()) &&
+                    !s.id.startsWith("mock-")
+                  );
+                });
+                return [...normalizedServer, ...uniqueLocal];
               });
-              return [...normalizedServer, ...uniqueLocal];
-            });
+            }
           }
+        } catch (e) {
+          // Backend not available (e.g. Vercel static)
         }
-      } catch (e) {
-        // Backend not available (e.g. Vercel static)
-      }
 
-      try {
-        const resBibles = await fetch(`/api/custom-bibles?accountId=${currentAccountId}`);
-        const ctBibles = resBibles.headers.get("content-type") || "";
-        if (resBibles.ok && ctBibles.includes("application/json")) {
-          const bibles = await resBibles.json();
-          if (Array.isArray(bibles) && bibles.length > 0) {
-            setCustomBibles((prev) => {
-              const serverIds = new Set(bibles.map((b) => b.id));
-              const uniqueLocal = prev.filter((b) => !serverIds.has(b.id));
-              return [...bibles, ...uniqueLocal];
-            });
+        try {
+          const resBibles = await fetch(`/api/custom-bibles?accountId=${currentAccountId}`);
+          const ctBibles = resBibles.headers.get("content-type") || "";
+          if (resBibles.ok && ctBibles.includes("application/json")) {
+            const bibles = await resBibles.json();
+            if (Array.isArray(bibles) && bibles.length > 0) {
+              setCustomBibles((prev) => {
+                const serverIds = new Set(bibles.map((b) => b.id));
+                const uniqueLocal = prev.filter((b) => !serverIds.has(b.id));
+                return [...bibles, ...uniqueLocal];
+              });
+            }
           }
+        } catch (e) {
+          // Backend not available
         }
-      } catch (e) {
-        // Backend not available
-      }
-      try {
-        const resLocalBibles = await fetch("/api/local-bibles");
-        const ctLocal = resLocalBibles.headers.get("content-type") || "";
-        if (resLocalBibles.ok && ctLocal.includes("application/json")) {
-          const localBibles = await resLocalBibles.json();
-          if (Array.isArray(localBibles) && localBibles.length > 0) {
-            setCustomBibles((prev) => {
-              const serverIds = new Set(localBibles.map((b) => b.id));
-              const uniqueLocal = prev.filter((b) => !serverIds.has(b.id));
-              return [...localBibles, ...uniqueLocal];
-            });
+        try {
+          const resLocalBibles = await fetch("/api/local-bibles");
+          const ctLocal = resLocalBibles.headers.get("content-type") || "";
+          if (resLocalBibles.ok && ctLocal.includes("application/json")) {
+            const localBibles = await resLocalBibles.json();
+            if (Array.isArray(localBibles) && localBibles.length > 0) {
+              setCustomBibles((prev) => {
+                const serverIds = new Set(localBibles.map((b) => b.id));
+                const uniqueLocal = prev.filter((b) => !serverIds.has(b.id));
+                return [...localBibles, ...uniqueLocal];
+              });
+            }
           }
+        } catch (e) {
+          // Backend not available
         }
-      } catch (e) {
-        // Backend not available
       }
 
       try {
@@ -3091,7 +3090,7 @@ export default function OperatorDashboard() {
   // Safe manual sync function that avoids on-mount race conditions overriding backend
   const syncSongsToBackend = async (songsList: Song[]) => {
     try {
-      if (songsList.length === 0) return;
+      if (songsList.length === 0 || !hasNodeBackend()) return;
       await fetch(`/api/custom-songs?accountId=${currentAccountId}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -3121,7 +3120,7 @@ export default function OperatorDashboard() {
   useEffect(() => {
     saveBiblesLocalStorage(customBibles);
 
-    if (!isInitialLoadCompleted) return;
+    if (!isInitialLoadCompleted || !hasNodeBackend()) return;
 
     const backupBibles = async () => {
       try {
@@ -13506,7 +13505,7 @@ export default function OperatorDashboard() {
                                     const filename = bg.substring(bg.lastIndexOf("/") + 1);
                                     if (filename) deleteMedia(filename);
 
-                                    if ((cleanPath || bg).includes("/backgrounds/")) {
+                                    if ((cleanPath || bg).includes("/backgrounds/") && hasNodeBackend()) {
                                       fetch(`/api/local-backgrounds?file=${encodeURIComponent(cleanPath || bg)}`, {
                                         method: "DELETE",
                                       }).catch(() => {});

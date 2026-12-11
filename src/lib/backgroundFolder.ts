@@ -5,6 +5,8 @@
  * (never converting images or videos into base64/code).
  */
 
+import { hasNodeBackend } from "./backendEnv";
+
 export interface BackgroundFolderListing {
   images: string[];
   videos: string[];
@@ -59,23 +61,25 @@ export async function fetchFolderBackgrounds(): Promise<BackgroundFolderListing>
   } catch {}
 
   // 2. Also query Express backend directory listing if available
-  try {
-    const res = await fetch("/api/local-backgrounds");
-    const ct = res.headers.get("content-type") || "";
-    if (res.ok && ct.includes("application/json")) {
-      const data = await res.json();
-      if (Array.isArray(data?.images)) {
-        data.images.forEach((u: unknown) => {
-          if (typeof u === "string" && u.trim()) images.add(u.trim());
-        });
+  if (hasNodeBackend()) {
+    try {
+      const res = await fetch("/api/local-backgrounds");
+      const ct = res.headers.get("content-type") || "";
+      if (res.ok && ct.includes("application/json")) {
+        const data = await res.json();
+        if (Array.isArray(data?.images)) {
+          data.images.forEach((u: unknown) => {
+            if (typeof u === "string" && u.trim()) images.add(u.trim());
+          });
+        }
+        if (Array.isArray(data?.videos)) {
+          data.videos.forEach((u: unknown) => {
+            if (typeof u === "string" && u.trim()) videos.add(u.trim());
+          });
+        }
       }
-      if (Array.isArray(data?.videos)) {
-        data.videos.forEach((u: unknown) => {
-          if (typeof u === "string" && u.trim()) videos.add(u.trim());
-        });
-      }
-    }
-  } catch {}
+    } catch {}
+  }
 
   return {
     images: Array.from(images),

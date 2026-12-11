@@ -8,6 +8,7 @@ import {
   SyncedSettings,
   getSyncRoomId,
 } from "../lib/cloudSync";
+import { hasNodeBackend, markBackendUnavailable } from "../lib/backendEnv";
 
 export function cleanUrlForBroadcast(url?: string): string | undefined {
   if (!url) return url;
@@ -337,11 +338,7 @@ export const useSocket = (explicitAccountId?: string) => {
     cloudRef.current = cloud;
 
     // 2. Socket.io (active when Express backend exists locally or on custom server URL)
-    const shouldTrySocketIo =
-      Boolean(targetServerUrl) ||
-      (typeof window !== "undefined" &&
-        !window.location.hostname.endsWith(".vercel.app") &&
-        !window.location.hostname.endsWith(".github.io"));
+    const shouldTrySocketIo = hasNodeBackend(targetServerUrl);
 
     let newSocket: Socket | null = null;
     if (shouldTrySocketIo) {
@@ -507,15 +504,32 @@ export const useSocket = (explicitAccountId?: string) => {
       const hasExplicitRoom = Boolean(params.get("room")?.trim());
       const isObsView = params.get("mode") === "obs" || params.get("obs") === "1";
 
+      const canPollLiveOutput = hasNodeBackend(targetServerUrl);
+      let backendMissing = !canPollLiveOutput;
+
       const fetchLiveSnapshot = async (isInitial: boolean) => {
-        if (pollStopped || isFetchingSnapshot) return;
+        if (pollStopped || isFetchingSnapshot || backendMissing) return;
+        if (typeof navigator !== "undefined" && navigator.onLine === false) {
+          pollTimeout = window.setTimeout(() => {
+            void fetchLiveSnapshot(false);
+          }, 2500);
+          return;
+        }
         isFetchingSnapshot = true;
         try {
           const res = await fetch(
             `${apiBase}/api/live-output?account=${encodeURIComponent(targetAccountId)}`,
             { cache: "no-store" }
           );
-          if (pollStopped || !res.ok) return;
+          if (res.status === 404) {
+            backendMissing = true;
+            if (!targetServerUrl) {
+              markBackendUnavailable();
+            }
+            return;
+          }
+          const ct = res.headers.get("content-type") || "";
+          if (pollStopped || !res.ok || !ct.includes("application/json")) return;
           const data = await res.json();
           if (pollStopped || !data) return;
           if (!hasExplicitRoom && typeof data.syncRoomId === "string" && data.syncRoomId.trim() && data.syncRoomId !== syncRoomId) {
@@ -538,7 +552,7 @@ export const useSocket = (explicitAccountId?: string) => {
           // Silent fallback retry on next tick
         } finally {
           isFetchingSnapshot = false;
-          if (!pollStopped) {
+          if (!pollStopped && !backendMissing) {
             const nextDelay = !socketRef.current?.connected
               ? 450
               : isObsView
@@ -551,7 +565,9 @@ export const useSocket = (explicitAccountId?: string) => {
         }
       };
 
-      void fetchLiveSnapshot(true);
+      if (!backendMissing) {
+        void fetchLiveSnapshot(true);
+      }
 
       handleVisibilityOrFocus = () => {
         if (pollStopped) return;
@@ -566,7 +582,9 @@ export const useSocket = (explicitAccountId?: string) => {
           }
         }
         cloudRef.current?.pingOperator();
-        void fetchLiveSnapshot(false);
+        if (!backendMissing) {
+          void fetchLiveSnapshot(false);
+        }
       };
       refreshViewerConnectionRef.current = handleVisibilityOrFocus;
       window.addEventListener("focus", handleVisibilityOrFocus);
@@ -584,7 +602,7 @@ export const useSocket = (explicitAccountId?: string) => {
           }
           return prev;
         });
-      }, 7500);
+      }, backendMissing ? 10500 : 7500);
 
       retryPingInterval = window.setInterval(() => {
         const cur = currentOperatorStatusRef.current;
@@ -660,14 +678,18 @@ export const useSocket = (explicitAccountId?: string) => {
 
     cloudRef.current?.publishSlide(cleaned);
 
-    if (isOperatorContext && typeof window !== "undefined") {
+    if (isOperatorContext && typeof window !== "undefined" && hasNodeBackend(targetServerUrl)) {
       const apiBase = targetServerUrl ? targetServerUrl.replace(/\/$/, "") : "";
       fetch(`${apiBase}/api/live-output`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ accountId: targetAccountId, slide: cleaned }),
         keepalive: true,
-      }).catch(() => {});
+      })
+        .then((res) => {
+          if (res.status === 404 && !targetServerUrl) markBackendUnavailable();
+        })
+        .catch(() => {});
     }
   }, [socket, targetAccountId, isOperatorContext, targetServerUrl, operatorSessionId]);
 
@@ -711,14 +733,18 @@ export const useSocket = (explicitAccountId?: string) => {
       activeSocket.emit("settings:change", { accountId: targetAccountId, settings: stampedSettings });
     }
     cloudRef.current?.publishSettings(stampedSettings);
-    if (isOperatorContext && typeof window !== "undefined") {
+    if (isOperatorContext && typeof window !== "undefined" && hasNodeBackend(targetServerUrl)) {
       const apiBase = targetServerUrl ? targetServerUrl.replace(/\/$/, "") : "";
       fetch(`${apiBase}/api/live-output`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ accountId: targetAccountId, settings: stampedSettings }),
         keepalive: true,
-      }).catch(() => {});
+      })
+        .then((res) => {
+          if (res.status === 404 && !targetServerUrl) markBackendUnavailable();
+        })
+        .catch(() => {});
     }
   }, [targetAccountId, applyIncomingSettings, socket, isOperatorContext, targetServerUrl, operatorSessionId]);
 
@@ -764,7 +790,7 @@ export const useSocket = (explicitAccountId?: string) => {
 
       cloudRef.current?.publishOperatorStatus(payload);
 
-      if (isOperatorContext && typeof window !== "undefined") {
+      if (isOperatorContext && typeof window !== "undefined" && hasNodeBackend(targetServerUrl)) {
         const apiBase = targetServerUrl ? targetServerUrl.replace(/\/$/, "") : "";
         const body = JSON.stringify({
           accountId: targetAccountId,
@@ -783,7 +809,11 @@ export const useSocket = (explicitAccountId?: string) => {
           headers: { "Content-Type": "application/json" },
           body,
           keepalive: true,
-        }).catch(() => {});
+        })
+          .then((res) => {
+            if (res.status === 404 && !targetServerUrl) markBackendUnavailable();
+          })
+          .catch(() => {});
       }
     },
     [targetAccountId, isOperatorContext, targetServerUrl, syncRoomId]

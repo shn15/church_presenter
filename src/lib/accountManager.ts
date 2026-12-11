@@ -3,6 +3,8 @@
  * Manages multi-account registration, login, switching, and scoped LocalStorage isolation.
  */
 
+import { hasNodeBackend } from "./backendEnv";
+
 export interface UserAccount {
   id: string;
   name: string;
@@ -48,11 +50,13 @@ export function saveAccounts(accounts: UserAccount[]): void {
   if (typeof window === "undefined") return;
   try {
     localStorage.setItem(STORAGE_ACCOUNTS_KEY, JSON.stringify(accounts));
-    fetch("/api/accounts", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(accounts)
-    }).catch(() => {});
+    if (hasNodeBackend()) {
+      fetch("/api/accounts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(accounts)
+      }).catch(() => {});
+    }
   } catch (e) {
     console.error("Failed to save accounts:", e);
   }

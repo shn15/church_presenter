@@ -14,6 +14,7 @@ import {
   getTextLineMotionVariant,
 } from "../../lib/slideAnimations";
 import { CameraFeed } from "../CameraFeed";
+import { hasNodeBackend } from "../../lib/backendEnv";
 
 const isVideo = (url?: string) => {
   if (!url) return false;
@@ -511,14 +512,16 @@ export default function ProjectorDisplay() {
 
       // Verify if there is currently an active shift on the server for this account
       let serverShift = null;
-      try {
-        const res = await fetch(`/api/current-shift?account=${encodeURIComponent(targetAcc)}`);
-        const ct = res.headers.get("content-type");
-        if (res.ok && ct && ct.includes("application/json")) {
-          serverShift = await res.json();
+      if (hasNodeBackend()) {
+        try {
+          const res = await fetch(`/api/current-shift?account=${encodeURIComponent(targetAcc)}`);
+          const ct = res.headers.get("content-type");
+          if (res.ok && ct && ct.includes("application/json")) {
+            serverShift = await res.json();
+          }
+        } catch (err) {
+          console.warn("Could not fetch server shift, using local/socket shift fallback:", err);
         }
-      } catch (err) {
-        console.warn("Could not fetch server shift, using local/socket shift fallback:", err);
       }
 
       const activeShift = (serverShift && serverShift.active)
