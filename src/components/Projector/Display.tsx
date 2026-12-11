@@ -500,14 +500,30 @@ export default function ProjectorDisplay() {
 
     try {
       setScannerLoading(true);
-      // Determine target account ID from scanned text or window URL
+      // Determine target account ID, sync room, and optional server URL from scanned text or window URL
       let targetAcc = "";
+      let targetRoom = "";
+      let targetServer = "";
       try {
         const scannedUrl = new URL(text, window.location.origin);
         targetAcc = scannedUrl.searchParams.get("account") || "";
+        targetRoom = scannedUrl.searchParams.get("room") || "";
+        targetServer = scannedUrl.searchParams.get("server") || "";
       } catch {}
       if (!targetAcc) {
         targetAcc = new URLSearchParams(window.location.search).get("account") || getActiveAccountId();
+      }
+      if (targetRoom) {
+        try {
+          const safeAcc = (targetAcc || "acc_default").replace(/[^a-zA-Z0-9_-]/g, "");
+          localStorage.setItem(`cp_sync_room_${safeAcc}`, targetRoom);
+          sessionStorage.setItem(`cp_sync_room_${safeAcc}`, targetRoom);
+        } catch {}
+      }
+      if (targetServer) {
+        try {
+          localStorage.setItem("cp_socket_server_url", targetServer);
+        } catch {}
       }
 
       // Verify if there is currently an active shift on the server for this account
@@ -535,11 +551,14 @@ export default function ProjectorDisplay() {
         sessionStorage.setItem("cp_scanned_shift_name", activeShift.name);
       }
       
-      // Update URL search parameters to be clean with mode=share and account
+      // Update URL search parameters to be clean with mode=share, account, room, and server
       const urlParams = new URLSearchParams(window.location.search);
       urlParams.set("mode", "share");
       if (targetAcc) urlParams.set("account", targetAcc);
+      if (targetRoom) urlParams.set("room", targetRoom);
+      if (targetServer) urlParams.set("server", targetServer);
       window.history.replaceState({}, "", `${window.location.pathname}?${urlParams.toString()}`);
+      window.dispatchEvent(new CustomEvent("cp:sync-config-updated"));
 
       // Re-authenticate immediately
       setIsSessionValid(true);
@@ -950,14 +969,12 @@ export default function ProjectorDisplay() {
 
   const isSystemChecking =
     isMobileShare &&
-    operatorStatus === null &&
-    !isExplicitOfflineSlide;
+    operatorStatus === null;
 
   const isSystemInactive =
     isMobileShare &&
-    (operatorStatus !== null
-      ? !operatorStatus.active || !operatorStatus.isLive
-      : isExplicitOfflineSlide);
+    operatorStatus !== null &&
+    (!operatorStatus.active || !operatorStatus.isLive);
 
   if (isSystemChecking) {
     return (

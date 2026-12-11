@@ -664,7 +664,7 @@ async function startServer() {
     return Boolean(
       storedOpStatus &&
         storedOpStatus.active === true &&
-        Date.now() - storedOpStatus.ts < 30000
+        Date.now() - storedOpStatus.ts < 45000
     );
   };
 
@@ -690,7 +690,7 @@ async function startServer() {
     const syncRoomId = accountSyncRoomMap.get(accountId) || null;
     const storedOpStatus = operatorStatusMap.get(accountId);
     const hasOp = hasActiveOperatorForAccount(accountId);
-    const isFreshStored = Boolean(storedOpStatus && Date.now() - storedOpStatus.ts < 30000);
+    const isFreshStored = Boolean(storedOpStatus && Date.now() - storedOpStatus.ts < 45000);
     const operatorStatus = hasOp
       ? {
           active: storedOpStatus ? storedOpStatus.active : true,

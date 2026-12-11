@@ -516,18 +516,62 @@ export default function OperatorDashboard() {
 
   useEffect(() => {
     publishOperatorStatus(true, isLiveRef.current);
-    const heartbeat = window.setInterval(() => {
+
+    let heartbeatWorker: Worker | null = null;
+    let workerBlobUrl: string | null = null;
+    let fallbackHeartbeat: number | undefined;
+
+    try {
+      if (typeof Worker !== "undefined" && typeof Blob !== "undefined") {
+        const blob = new Blob(
+          ["setInterval(() => { postMessage('tick'); }, 8000);"],
+          { type: "application/javascript" }
+        );
+        workerBlobUrl = URL.createObjectURL(blob);
+        heartbeatWorker = new Worker(workerBlobUrl);
+        heartbeatWorker.onmessage = () => {
+          publishOperatorStatus(true, isLiveRef.current);
+        };
+      }
+    } catch {
+      heartbeatWorker = null;
+    }
+
+    if (!heartbeatWorker) {
+      fallbackHeartbeat = window.setInterval(() => {
+        publishOperatorStatus(true, isLiveRef.current);
+      }, 8000);
+    }
+
+    const handleWakePublish = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
       publishOperatorStatus(true, isLiveRef.current);
-    }, 8000);
+    };
 
     const handlePageHide = () => {
       publishOperatorStatus(false, false);
     };
+    window.addEventListener("focus", handleWakePublish);
+    window.addEventListener("online", handleWakePublish);
+    document.addEventListener("visibilitychange", handleWakePublish);
     window.addEventListener("pagehide", handlePageHide);
     window.addEventListener("beforeunload", handlePageHide);
 
     return () => {
-      window.clearInterval(heartbeat);
+      if (heartbeatWorker) {
+        heartbeatWorker.terminate();
+      }
+      if (workerBlobUrl) {
+        URL.revokeObjectURL(workerBlobUrl);
+      }
+      if (fallbackHeartbeat) {
+        window.clearInterval(fallbackHeartbeat);
+      }
+      window.removeEventListener("focus", handleWakePublish);
+      window.removeEventListener("online", handleWakePublish);
+      document.removeEventListener("visibilitychange", handleWakePublish);
       window.removeEventListener("pagehide", handlePageHide);
       window.removeEventListener("beforeunload", handlePageHide);
       publishOperatorStatus(false, false);
@@ -4819,7 +4863,7 @@ export default function OperatorDashboard() {
                     <button
                       onClick={() => {
                         setActiveMenu(null);
-                        publishOperatorStatus(false, false);
+                        publishOperatorStatus(false, false, true);
                         showToast(
                           `Sesi operator ${username} berhasil keluar`,
                           "info",
@@ -4841,7 +4885,7 @@ export default function OperatorDashboard() {
           {/* Active User Avatar Badge (Quick access to Account profile) */}
           <button
             onClick={() => {
-              publishOperatorStatus(false, false);
+              publishOperatorStatus(false, false, true);
               navigate("/");
             }}
             title="Klik untuk berpindah atau mengelola Akun Gereja"
@@ -13306,7 +13350,7 @@ export default function OperatorDashboard() {
                       )
                     ) {
                       setShowAccountModal(false);
-                      publishOperatorStatus(false, false);
+                      publishOperatorStatus(false, false, true);
                       showToast(`Sesi ${username} telah ditutup.`, "info");
                       setTimeout(() => navigate("/"), 600);
                     }

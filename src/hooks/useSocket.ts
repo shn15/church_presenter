@@ -54,6 +54,20 @@ function cleanSlideForBroadcast(slide: Slide): Slide {
 }
 
 export const useSocket = (explicitAccountId?: string) => {
+  const [configRevision, setConfigRevision] = useState(0);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleConfigUpdate = () => {
+      setDiscoveredSyncRoomId(null);
+      setConfigRevision((v) => v + 1);
+    };
+    window.addEventListener("cp:sync-config-updated", handleConfigUpdate);
+    return () => {
+      window.removeEventListener("cp:sync-config-updated", handleConfigUpdate);
+    };
+  }, []);
+
   // Target account ID either passed explicitly, read from URL param, or active account in storage
   const targetAccountId = useMemo(() => {
     if (explicitAccountId) return explicitAccountId;
@@ -62,9 +76,9 @@ export const useSocket = (explicitAccountId?: string) => {
       if (urlAccount) return urlAccount;
     }
     return getActiveAccountId();
-  }, [explicitAccountId]);
+  }, [explicitAccountId, configRevision]);
 
-  const initialSyncRoomId = useMemo(() => getSyncRoomId(targetAccountId), [targetAccountId]);
+  const initialSyncRoomId = useMemo(() => getSyncRoomId(targetAccountId), [targetAccountId, configRevision]);
   const [discoveredSyncRoomId, setDiscoveredSyncRoomId] = useState<string | null>(null);
   const syncRoomId = discoveredSyncRoomId || initialSyncRoomId;
   const isOperatorContext = useMemo(() => {
@@ -78,8 +92,12 @@ export const useSocket = (explicitAccountId?: string) => {
   const cloudRef = useRef<CloudSyncClient | null>(null);
   const socketRef = useRef<Socket | null>(null);
   const refreshViewerConnectionRef = useRef<(() => void) | null>(null);
+  const mountAtRef = useRef<number>(Date.now());
   const lastHeartbeatAtRef = useRef<number>(0);
   const lastCloudLiveAtRef = useRef<number>(0);
+  const lastWakeOrPingAtRef = useRef<number>(Date.now());
+  const livenessCheckStartedAtRef = useRef<number>(0);
+  const manualPingTimeoutRef = useRef<number | null>(null);
   const latestOperatorStatusRef = useRef<{ active: boolean; isLive: boolean }>({
     active: true,
     isLive: true,
@@ -139,7 +157,7 @@ export const useSocket = (explicitAccountId?: string) => {
     const storedServer = localStorage.getItem("cp_socket_server_url");
     if (storedServer) return storedServer;
     return undefined;
-  }, []);
+  }, [configRevision]);
 
   const operatorSessionId = useMemo(
     () => `op_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
@@ -288,16 +306,29 @@ export const useSocket = (explicitAccountId?: string) => {
     if (source === "cloud" && status.active) {
       lastCloudLiveAtRef.current = Date.now();
     }
-    if (
-      source === "server" &&
-      !status.active &&
-      lastCloudLiveAtRef.current > 0 &&
-      Date.now() - lastCloudLiveAtRef.current < 25000
-    ) {
-      return;
+    if (source === "server" && !status.active) {
+      if (
+        lastCloudLiveAtRef.current > 0 &&
+        Date.now() - lastCloudLiveAtRef.current < 35000
+      ) {
+        return;
+      }
+      // During initial handshake window, do not let a stale passive server offline state
+      // short-circuit checking before CloudSync has finished probing brokers.
+      if (
+        currentOperatorStatusRef.current === null &&
+        Date.now() - mountAtRef.current < 8500
+      ) {
+        return;
+      }
     }
     if (status.active) {
       lastHeartbeatAtRef.current = Date.now();
+      livenessCheckStartedAtRef.current = 0;
+      if (manualPingTimeoutRef.current && typeof window !== "undefined") {
+        window.clearTimeout(manualPingTimeoutRef.current);
+        manualPingTimeoutRef.current = null;
+      }
     }
     const normalized = {
       active: Boolean(status.active),
@@ -494,11 +525,16 @@ export const useSocket = (explicitAccountId?: string) => {
     let livenessInterval: number | undefined;
     let retryPingInterval: number | undefined;
     let pollTimeout: number | undefined;
+    const startupPingTimers: number[] = [];
     let pollStopped = false;
     let isFetchingSnapshot = false;
     let handleVisibilityOrFocus: (() => void) | null = null;
 
     if (!isOperatorContext && typeof window !== "undefined") {
+      mountAtRef.current = Date.now();
+      lastWakeOrPingAtRef.current = Date.now();
+      livenessCheckStartedAtRef.current = 0;
+
       const apiBase = targetServerUrl ? targetServerUrl.replace(/\/$/, "") : "";
       const params = new URLSearchParams(window.location.search);
       const hasExplicitRoom = Boolean(params.get("room")?.trim());
@@ -574,6 +610,8 @@ export const useSocket = (explicitAccountId?: string) => {
         if (typeof document !== "undefined" && document.visibilityState === "hidden") {
           return;
         }
+        lastWakeOrPingAtRef.current = Date.now();
+        livenessCheckStartedAtRef.current = 0;
         if (socketRef.current) {
           if (!socketRef.current.connected) {
             socketRef.current.connect();
@@ -593,6 +631,16 @@ export const useSocket = (explicitAccountId?: string) => {
         document.addEventListener("visibilitychange", handleVisibilityOrFocus);
       }
 
+      [1500, 4000, 7500].forEach((delay) => {
+        const t = window.setTimeout(() => {
+          const cur = currentOperatorStatusRef.current;
+          if (!pollStopped && (cur === null || !cur.active)) {
+            cloudRef.current?.pingOperator();
+          }
+        }, delay);
+        startupPingTimers.push(t);
+      });
+
       initialTimeout = window.setTimeout(() => {
         setOperatorStatus((prev) => {
           if (prev === null) {
@@ -602,7 +650,7 @@ export const useSocket = (explicitAccountId?: string) => {
           }
           return prev;
         });
-      }, backendMissing ? 10500 : 7500);
+      }, backendMissing ? 12000 : 8500);
 
       retryPingInterval = window.setInterval(() => {
         const cur = currentOperatorStatusRef.current;
@@ -612,13 +660,39 @@ export const useSocket = (explicitAccountId?: string) => {
             socketRef.current.connect();
           }
         }
-      }, 5000);
+      }, 4500);
 
       livenessInterval = window.setInterval(() => {
-        if (lastHeartbeatAtRef.current > 0 && Date.now() - lastHeartbeatAtRef.current > 35000) {
-          const offline = { active: false, isLive: false };
-          currentOperatorStatusRef.current = offline;
-          setOperatorStatus(offline);
+        const cur = currentOperatorStatusRef.current;
+        if (!cur || !cur.active) {
+          livenessCheckStartedAtRef.current = 0;
+          return;
+        }
+        if (Date.now() - lastWakeOrPingAtRef.current < 12000) {
+          return;
+        }
+        if (lastHeartbeatAtRef.current > 0 && Date.now() - lastHeartbeatAtRef.current > 50000) {
+          if (livenessCheckStartedAtRef.current === 0) {
+            livenessCheckStartedAtRef.current = Date.now();
+            cloudRef.current?.pingOperator();
+            if (socketRef.current) {
+              if (!socketRef.current.connected) {
+                socketRef.current.connect();
+              } else {
+                socketRef.current.emit("join:account", { accountId: targetAccountId });
+              }
+            }
+            if (!backendMissing) {
+              void fetchLiveSnapshot(false);
+            }
+          } else if (Date.now() - livenessCheckStartedAtRef.current > 12000) {
+            livenessCheckStartedAtRef.current = 0;
+            const offline = { active: false, isLive: false };
+            currentOperatorStatusRef.current = offline;
+            setOperatorStatus(offline);
+          }
+        } else {
+          livenessCheckStartedAtRef.current = 0;
         }
       }, 4000);
     }
@@ -626,6 +700,11 @@ export const useSocket = (explicitAccountId?: string) => {
     return () => {
       pollStopped = true;
       refreshViewerConnectionRef.current = null;
+      startupPingTimers.forEach((t) => window.clearTimeout(t));
+      if (manualPingTimeoutRef.current) {
+        window.clearTimeout(manualPingTimeoutRef.current);
+        manualPingTimeoutRef.current = null;
+      }
       if (pollTimeout) window.clearTimeout(pollTimeout);
       if (initialTimeout) window.clearTimeout(initialTimeout);
       if (retryPingInterval) window.clearInterval(retryPingInterval);
@@ -762,7 +841,7 @@ export const useSocket = (explicitAccountId?: string) => {
   }, [targetAccountId]);
 
   const publishOperatorStatus = useCallback(
-    (active: boolean, liveState: boolean) => {
+    (active: boolean, liveState: boolean, explicitOffline = false) => {
       const payload = { active, isLive: active ? liveState : false };
       latestOperatorStatusRef.current = payload;
       currentOperatorStatusRef.current = payload;
@@ -788,7 +867,10 @@ export const useSocket = (explicitAccountId?: string) => {
         });
       }
 
-      cloudRef.current?.publishOperatorStatus(payload);
+      cloudRef.current?.publishOperatorStatus({
+        ...payload,
+        ...(explicitOffline ? { explicitOffline: true } : {}),
+      });
 
       if (isOperatorContext && typeof window !== "undefined" && hasNodeBackend(targetServerUrl)) {
         const apiBase = targetServerUrl ? targetServerUrl.replace(/\/$/, "") : "";
@@ -820,6 +902,8 @@ export const useSocket = (explicitAccountId?: string) => {
   );
 
   const pingOperator = useCallback(() => {
+    lastWakeOrPingAtRef.current = Date.now();
+    livenessCheckStartedAtRef.current = 0;
     currentOperatorStatusRef.current = null;
     setOperatorStatus(null);
     if (typeof window !== "undefined" && typeof BroadcastChannel !== "undefined") {
@@ -829,7 +913,11 @@ export const useSocket = (explicitAccountId?: string) => {
     }
     refreshViewerConnectionRef.current?.();
     if (typeof window !== "undefined") {
-      window.setTimeout(() => {
+      if (manualPingTimeoutRef.current) {
+        window.clearTimeout(manualPingTimeoutRef.current);
+      }
+      manualPingTimeoutRef.current = window.setTimeout(() => {
+        manualPingTimeoutRef.current = null;
         setOperatorStatus((prev) => {
           if (prev === null) {
             const offline = { active: false, isLive: false };
@@ -838,7 +926,7 @@ export const useSocket = (explicitAccountId?: string) => {
           }
           return prev;
         });
-      }, 6500);
+      }, 7500);
     }
   }, [targetAccountId]);
 
