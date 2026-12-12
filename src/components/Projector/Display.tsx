@@ -221,8 +221,20 @@ const isLightBg = (bg: string | undefined): boolean => {
 };
 
 export default function ProjectorDisplay() {
-  const { currentSlide, currentShift, syncedSettings, mediaUpdateTick, requestCloudMedia, operatorStatus, pingOperator } = useSocket();
+  const {
+    currentSlide,
+    currentShift,
+    syncedSettings,
+    mediaUpdateTick,
+    requestCloudMedia,
+    operatorStatus,
+    pingOperator,
+    cloudConnectedCount,
+    syncRoomId,
+  } = useSocket();
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
+  const [showManualRoomInput, setShowManualRoomInput] = useState(false);
+  const [manualRoomCode, setManualRoomCode] = useState("");
 
   const prevBlobUrlsRef = useRef<string[]>([]);
 
@@ -574,6 +586,52 @@ export default function ProjectorDisplay() {
     } finally {
       setScannerLoading(false);
     }
+  };
+
+  const applyManualRoomCode = (rawInput: string) => {
+    const trimmed = rawInput.trim();
+    if (!trimmed) return;
+    let targetRoom = trimmed;
+    let targetAcc = "";
+    let targetServer = "";
+
+    if (trimmed.includes("http://") || trimmed.includes("https://") || trimmed.includes("room=")) {
+      try {
+        const parsed = new URL(trimmed, window.location.origin);
+        targetRoom = parsed.searchParams.get("room") || trimmed;
+        targetAcc = parsed.searchParams.get("account") || "";
+        targetServer = parsed.searchParams.get("server") || "";
+      } catch {}
+    }
+
+    if (!targetAcc) {
+      const accMatch = targetRoom.match(/^cp-(acc_[a-zA-Z0-9_]+?)(?:-[a-zA-Z0-9]+)?$/) ||
+        targetRoom.match(/^cp-(acc_default)(?:-[a-zA-Z0-9]+)?$/);
+      if (accMatch?.[1]) {
+        targetAcc = accMatch[1];
+      } else {
+        targetAcc = new URLSearchParams(window.location.search).get("account") || getActiveAccountId();
+      }
+    }
+
+    try {
+      const safeAcc = (targetAcc || "acc_default").replace(/[^a-zA-Z0-9_-]/g, "");
+      localStorage.setItem(`cp_sync_room_${safeAcc}`, targetRoom);
+      sessionStorage.setItem(`cp_sync_room_${safeAcc}`, targetRoom);
+      if (targetServer) {
+        localStorage.setItem("cp_socket_server_url", targetServer);
+      }
+      const urlParams = new URLSearchParams(window.location.search);
+      urlParams.set("mode", "share");
+      if (targetAcc) urlParams.set("account", targetAcc);
+      urlParams.set("room", targetRoom);
+      if (targetServer) urlParams.set("server", targetServer);
+      window.history.replaceState({}, "", `${window.location.pathname}?${urlParams.toString()}`);
+      window.dispatchEvent(new CustomEvent("cp:sync-config-updated"));
+      setShowManualRoomInput(false);
+      setManualRoomCode("");
+      pingOperator();
+    } catch {}
   };
 
   useEffect(() => {
@@ -979,16 +1037,31 @@ export default function ProjectorDisplay() {
   if (isSystemChecking) {
     return (
       <div className="bg-[#000000] w-screen h-screen flex flex-col items-center justify-center text-slate-100 font-sans p-6 text-center">
-        <div className="border border-[#27272a] bg-[#09090b]/95 p-8 rounded-3xl max-w-sm w-full flex flex-col items-center shadow-2xl backdrop-blur-xl">
-          <div className="w-14 h-14 rounded-2xl bg-[#141417] border border-[#cca000]/45 flex items-center justify-center mb-5 text-[#f5cc00]">
+        {renderScannerModal()}
+        <div className="border border-[#27272a] bg-[#09090b]/95 p-7 rounded-3xl max-w-sm w-full flex flex-col items-center shadow-2xl backdrop-blur-xl">
+          <div className="w-14 h-14 rounded-2xl bg-[#141417] border border-[#cca000]/45 flex items-center justify-center mb-4 text-[#f5cc00]">
             <RefreshCw className="w-6 h-6 animate-spin" />
           </div>
-          <h2 className="text-base font-bold uppercase tracking-wider text-slate-100 mb-2">
+          <h2 className="text-base font-bold uppercase tracking-wider text-slate-100 mb-1.5">
             Menghubungkan...
           </h2>
-          <p className="text-xs text-slate-300 leading-relaxed">
+          <p className="text-xs text-slate-300 leading-relaxed mb-4">
             Memeriksa status layanan ibadah aktif.
           </p>
+          <div className="w-full py-2 px-3 rounded-xl bg-[#000000] border border-[#27272a] text-[10px] font-mono text-slate-400 flex items-center justify-between mb-4">
+            <span>Jalur Cloud:</span>
+            <span className={cloudConnectedCount > 0 ? "text-emerald-400 font-bold" : "text-[#f5cc00]"}>
+              {cloudConnectedCount > 0 ? `${cloudConnectedCount}/4 Aktif` : "Mencari Rute..."}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={openScanner}
+            className="w-full py-2.5 px-4 rounded-xl bg-[#141417] hover:bg-[#202024] border border-[#27272a] text-slate-200 font-bold text-[11px] uppercase tracking-wider transition-all flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <QrCode className="w-3.5 h-3.5 text-[#f5cc00]" />
+            Pindai QR Ulang
+          </button>
         </div>
       </div>
     );
@@ -997,25 +1070,85 @@ export default function ProjectorDisplay() {
   if (isSystemInactive) {
     return (
       <div className="bg-[#000000] w-screen h-screen flex flex-col items-center justify-center text-slate-100 font-sans p-6 text-center">
-        <div className="border border-[#27272a] bg-[#09090b]/95 p-8 rounded-3xl max-w-sm w-full flex flex-col items-center shadow-2xl backdrop-blur-xl">
-          <div className="w-16 h-16 rounded-2xl bg-[#141417] border border-[#cca000]/35 flex items-center justify-center mb-5 text-[#cca000]">
+        {renderScannerModal()}
+        <div className="border border-[#27272a] bg-[#09090b]/95 p-7 rounded-3xl max-w-sm w-full flex flex-col items-center shadow-2xl backdrop-blur-xl">
+          <div className="w-16 h-16 rounded-2xl bg-[#141417] border border-[#cca000]/35 flex items-center justify-center mb-4 text-[#cca000]">
             <PowerOff className="w-7 h-7" />
           </div>
-          <h2 className="text-lg font-bold uppercase tracking-wider text-slate-100 mb-2">
+          <h2 className="text-lg font-bold uppercase tracking-wider text-slate-100 mb-1.5">
             System Nonaktif
           </h2>
-          <p className="text-xs text-slate-300 leading-relaxed mb-6">
-            System nonaktif, tidak ada ibadah terdeteksi.
+          <p className="text-xs text-slate-300 leading-relaxed mb-4">
+            System nonaktif atau ruang belum terhubung dengan operator.
           </p>
-          <button
-            type="button"
-            onClick={() => pingOperator()}
-            className="w-full py-3 px-5 rounded-xl bg-[#141417] hover:bg-[#202024] border border-[#cca000]/45 text-[#f5cc00] font-bold text-xs uppercase tracking-widest transition-all active:scale-95 flex items-center justify-center gap-2 cursor-pointer mb-4"
-          >
-            <RefreshCw className="w-3.5 h-3.5 text-[#f5cc00]" />
-            Periksa Ulang
-          </button>
-          <div className="text-[10px] text-[#cca000] font-mono uppercase tracking-widest border-t border-[#27272a] pt-4 w-full">
+
+          <div className="w-full py-2 px-3 rounded-xl bg-[#000000] border border-[#27272a] text-[10px] font-mono text-slate-400 space-y-1 mb-4 text-left">
+            <div className="flex items-center justify-between">
+              <span>Jalur Cloud:</span>
+              <span className={cloudConnectedCount > 0 ? "text-emerald-400 font-bold" : "text-rose-400"}>
+                {cloudConnectedCount > 0 ? `${cloudConnectedCount}/4 Aktif` : "Terputus"}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span>Ruang:</span>
+              <span className="text-[#cca000] truncate max-w-[170px]">{syncRoomId}</span>
+            </div>
+          </div>
+
+          <div className="w-full space-y-2 mb-4">
+            <button
+              type="button"
+              onClick={() => pingOperator()}
+              className="w-full py-3 px-5 rounded-xl bg-[#f5cc00] hover:bg-[#ffd60a] text-[#000000] font-black text-xs uppercase tracking-widest transition-all active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Periksa Ulang
+            </button>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={openScanner}
+                className="py-2.5 px-3 rounded-xl bg-[#141417] hover:bg-[#202024] border border-[#27272a] text-slate-200 font-bold text-[10px] uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <QrCode className="w-3.5 h-3.5 text-[#f5cc00]" />
+                Pindai QR
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowManualRoomInput((v) => !v)}
+                className="py-2.5 px-3 rounded-xl bg-[#141417] hover:bg-[#202024] border border-[#27272a] text-slate-200 font-bold text-[10px] uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                Kode Ruang
+              </button>
+            </div>
+
+            {showManualRoomInput && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  applyManualRoomCode(manualRoomCode);
+                }}
+                className="flex gap-1.5 pt-1"
+              >
+                <input
+                  type="text"
+                  value={manualRoomCode}
+                  onChange={(e) => setManualRoomCode(e.target.value)}
+                  placeholder="Tempel Kode Ruang / Link..."
+                  className="flex-1 bg-[#000000] border border-[#27272a] focus:border-[#f5cc00] rounded-lg px-2.5 py-2 text-[11px] font-mono text-slate-100 outline-none"
+                />
+                <button
+                  type="submit"
+                  className="px-3 py-2 rounded-lg bg-[#f5cc00] hover:bg-[#ffd60a] text-[#000000] font-black text-[10px] uppercase tracking-wider cursor-pointer"
+                >
+                  Masuk
+                </button>
+              </form>
+            )}
+          </div>
+
+          <div className="text-[10px] text-[#cca000] font-mono uppercase tracking-widest border-t border-[#27272a] pt-3 w-full">
             Church Presenter Cloud Sync
           </div>
         </div>

@@ -69,6 +69,11 @@ import {
   Camera,
   RefreshCw,
   FlipHorizontal,
+  Download,
+  Share2,
+  Check,
+  Users,
+  Wifi,
 } from "lucide-react";
 import {
   CameraFeed,
@@ -490,6 +495,8 @@ export default function OperatorDashboard() {
     currentSlide,
     changeSlide: origChangeSlide,
     clientCount,
+    cloudConnectedCount,
+    syncRoomId,
     currentShift,
     updateShift,
     syncSettings,
@@ -524,7 +531,7 @@ export default function OperatorDashboard() {
     try {
       if (typeof Worker !== "undefined" && typeof Blob !== "undefined") {
         const blob = new Blob(
-          ["setInterval(() => { postMessage('tick'); }, 8000);"],
+          ["setInterval(() => { postMessage('tick'); }, 12000);"],
           { type: "application/javascript" }
         );
         workerBlobUrl = URL.createObjectURL(blob);
@@ -540,7 +547,7 @@ export default function OperatorDashboard() {
     if (!heartbeatWorker) {
       fallbackHeartbeat = window.setInterval(() => {
         publishOperatorStatus(true, isLiveRef.current);
-      }, 8000);
+      }, 12000);
     }
 
     const handleWakePublish = () => {
@@ -978,6 +985,98 @@ export default function OperatorDashboard() {
   const [activeMenu, setActiveMenu] = useState<string | null>(null);
   const [showNewSubmenu, setShowNewSubmenu] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
+  const [shareCopied, setShareCopied] = useState<"link" | "room" | null>(null);
+  const shareQrRef = useRef<HTMLDivElement>(null);
+
+  const copyShareText = (text: string, kind: "link" | "room") => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        void navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      setShareCopied(kind);
+      setTimeout(() => setShareCopied((prev) => (prev === kind ? null : prev)), 2000);
+      showToast(
+        kind === "link"
+          ? "Link Mobile Share berhasil disalin!"
+          : "Kode Ruang berhasil disalin!",
+        "success",
+      );
+    } catch {
+      showToast("Gagal menyalin teks ke clipboard", "warn");
+    }
+  };
+
+  const downloadShareQrPng = () => {
+    try {
+      const svgEl = shareQrRef.current?.querySelector("svg");
+      if (!svgEl) return;
+      const serializer = new XMLSerializer();
+      const svgStr = serializer.serializeToString(svgEl);
+      const svgBlob = new Blob([svgStr], { type: "image/svg+xml;charset=utf-8" });
+      const svgUrl = URL.createObjectURL(svgBlob);
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 680;
+        canvas.height = 820;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+          ctx.fillStyle = "#09090b";
+          ctx.font = "900 30px sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText("CHURCH PRESENTER", canvas.width / 2, 68);
+
+          ctx.fillStyle = "#52525b";
+          ctx.font = "600 18px sans-serif";
+          ctx.fillText(
+            (currentAccount?.name || "Live Mobile Share").slice(0, 36),
+            canvas.width / 2,
+            102,
+          );
+
+          ctx.drawImage(img, 90, 140, 500, 500);
+
+          ctx.fillStyle = "#09090b";
+          ctx.font = "700 20px sans-serif";
+          ctx.fillText("Scan QR untuk mengikuti slide ibadah", canvas.width / 2, 690);
+
+          ctx.fillStyle = "#71717a";
+          ctx.font = "700 17px monospace";
+          ctx.fillText(`Kode Ruang: ${syncRoomId}`, canvas.width / 2, 735);
+
+          ctx.fillStyle = "#a1a1aa";
+          ctx.font = "500 13px sans-serif";
+          ctx.fillText("Mendukung ratusan jemaat secara real-time", canvas.width / 2, 775);
+
+          const pngUrl = canvas.toDataURL("image/png");
+          const a = document.createElement("a");
+          a.href = pngUrl;
+          a.download = `QR-Mobile-Share-${currentAccount?.username || "ibadah"}.png`;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          showToast("Gambar QR Mobile Share berhasil diunduh!", "success");
+        }
+        URL.revokeObjectURL(svgUrl);
+      };
+      img.src = svgUrl;
+    } catch {
+      showToast("Gagal mengunduh gambar QR", "warn");
+    }
+  };
+
   const [showProjectionDropdown, setShowProjectionDropdown] = useState(false);
   const [showSaveModal, setShowSaveModal] = useState(false);
   const [showPresentationModal, setShowPresentationModal] = useState(false);
@@ -11257,36 +11356,211 @@ export default function OperatorDashboard() {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              className="absolute inset-0 bg-black/75 backdrop-blur-md"
+              className="absolute inset-0 bg-black/80 backdrop-blur-md"
             />
             <motion.div
-              initial={{ scale: 0.9, opacity: 0 }}
+              initial={{ scale: 0.94, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.9, opacity: 0 }}
+              exit={{ scale: 0.94, opacity: 0 }}
               onClick={(e) => e.stopPropagation()}
-              className="relative bg-[#09090b] border border-[#27272a] p-8 rounded-2xl shadow-[0_24px_60px_rgba(0,0,0,0.85)] max-w-sm w-full text-center"
+              className="relative bg-[#09090b] border border-[#27272a] p-6 rounded-2xl shadow-[0_24px_60px_rgba(0,0,0,0.85)] max-w-md w-full text-center"
             >
-              <div className="mb-6 flex flex-col items-center">
-                <div className="p-4 bg-white rounded-xl mb-4 shadow-lg">
-                  <QRCodeSVG value={projectorUrl} size={180} level="H" />
+              {/* Header */}
+              <div className="flex items-center justify-between mb-4 pb-3 border-b border-[#27272a]">
+                <div className="flex items-center gap-2 text-left">
+                  <div className="w-8 h-8 rounded-lg bg-[#141417] border border-[#cca000]/40 flex items-center justify-center text-[#f5cc00]">
+                    <QrCode className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-black text-slate-100 uppercase tracking-tight leading-none">
+                      Live Mobile Share
+                    </h3>
+                    <p className="text-[10px] text-slate-400 mt-0.5">
+                      Mode Siaran Massal (Ratusan Jemaat)
+                    </p>
+                  </div>
                 </div>
-                <h3 className="text-lg font-black text-slate-100 uppercase tracking-tight">
-                  Live Mobile View
-                </h3>
-                <p className="text-xs text-slate-400 mt-2">
-                  Scan QR code ini untuk melihat slide langsung di handphone
+                <button
+                  type="button"
+                  onClick={() => setShowShareModal(false)}
+                  className="p-1.5 rounded-lg bg-[#141417] hover:bg-[#202024] border border-[#27272a] text-slate-400 hover:text-slate-100 transition-colors cursor-pointer"
+                >
+                  <XCircle className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Live Health & Capacity Stats */}
+              <div className="grid grid-cols-2 gap-2 mb-4 text-left">
+                <div className="bg-[#000000] border border-[#27272a] rounded-xl px-3 py-2 flex items-center gap-2.5">
+                  <div
+                    className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                      cloudConnectedCount > 0
+                        ? "bg-emerald-500/15 border border-emerald-500/35 text-emerald-400"
+                        : "bg-amber-500/15 border border-amber-500/35 text-amber-400"
+                    }`}
+                  >
+                    <Wifi className="w-3.5 h-3.5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[9px] text-slate-400 uppercase font-bold tracking-wider">
+                      Jalur Cloud Sync
+                    </div>
+                    <div
+                      className={`text-[11px] font-black truncate ${
+                        cloudConnectedCount > 0 ? "text-emerald-300" : "text-amber-300"
+                      }`}
+                    >
+                      {cloudConnectedCount > 0
+                        ? `${cloudConnectedCount}/4 Server Aktif`
+                        : "Menghubungkan..."}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="bg-[#000000] border border-[#27272a] rounded-xl px-3 py-2 flex items-center gap-2.5">
+                  <div className="w-7 h-7 rounded-lg bg-[#141417] border border-[#cca000]/40 flex items-center justify-center text-[#f5cc00] shrink-0">
+                    <Users className="w-3.5 h-3.5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[9px] text-slate-400 uppercase font-bold tracking-wider">
+                      Socket Lokal
+                    </div>
+                    <div className="text-[11px] font-black text-slate-100 tabular-nums">
+                      {clientCount} Terhubung
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* QR Code Card */}
+              <div className="flex flex-col items-center mb-4">
+                <div
+                  ref={shareQrRef}
+                  className="p-3.5 bg-white rounded-2xl shadow-lg border-2 border-[#f5cc00]/40 mb-3"
+                >
+                  <QRCodeSVG value={projectorUrl} size={184} level="H" includeMargin={false} />
+                </div>
+                <p className="text-[11px] text-slate-300 max-w-xs leading-relaxed">
+                  Jemaat cukup scan QR atau buka link di bawah untuk mengikuti slide secara langsung.
                 </p>
               </div>
-              <div className="bg-[#000000] p-3 rounded-lg border border-[#27272a] mb-6 select-all cursor-copy">
-                <p className="text-[10px] font-mono text-[#f5cc00] break-all">
-                  {projectorUrl}
-                </p>
+
+              {/* Kode Ruang & Copyable Link */}
+              <div className="space-y-2 mb-4 text-left">
+                <div className="flex items-center justify-between bg-[#000000] border border-[#27272a] rounded-xl px-3 py-2">
+                  <div className="min-w-0">
+                    <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400 block">
+                      Kode Ruang Manual
+                    </span>
+                    <span className="text-xs font-mono font-bold text-[#f5cc00] select-all">
+                      {syncRoomId}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => copyShareText(syncRoomId, "room")}
+                    className="px-2.5 py-1.5 rounded-lg bg-[#141417] hover:bg-[#202024] border border-[#27272a] text-[10px] font-bold text-slate-200 flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+                  >
+                    {shareCopied === "room" ? (
+                      <>
+                        <Check className="w-3 h-3 text-emerald-400" />
+                        <span className="text-emerald-300">Tersalin</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3 text-[#cca000]" />
+                        <span>Salin Kode</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => copyShareText(projectorUrl, "link")}
+                  title="Klik untuk menyalin link Mobile Share"
+                  className="w-full text-left bg-[#000000] hover:bg-[#141417]/70 p-2.5 rounded-xl border border-[#27272a] hover:border-[#cca000]/55 transition-all cursor-pointer flex items-center justify-between gap-2 group"
+                >
+                  <p className="text-[10px] font-mono text-slate-300 group-hover:text-[#f5cc00] break-all line-clamp-2">
+                    {projectorUrl}
+                  </p>
+                  <span className="shrink-0 p-1.5 rounded-lg bg-[#141417] border border-[#27272a] text-[#f5cc00]">
+                    {shareCopied === "link" ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                  </span>
+                </button>
               </div>
+
+              {/* Action Grid */}
+              <div className="grid grid-cols-2 gap-2 mb-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    toggleMasterOverride("qr");
+                    setShowShareModal(false);
+                  }}
+                  className={`py-2.5 px-3 rounded-xl font-black text-[10px] uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                    masterOverride === "qr"
+                      ? "bg-emerald-500/20 border border-emerald-400/50 text-emerald-200"
+                      : "bg-[#f5cc00] hover:bg-[#ffd60a] text-[#000000]"
+                  }`}
+                >
+                  <Monitor className="w-3.5 h-3.5" />
+                  {masterOverride === "qr" ? "Sembunyikan QR Layar" : "Tampilkan QR di Layar"}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={downloadShareQrPng}
+                  className="py-2.5 px-3 rounded-xl bg-[#141417] hover:bg-[#202024] border border-[#27272a] hover:border-[#cca000]/55 text-slate-100 font-bold text-[10px] uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#f5cc00]" />
+                  Unduh QR PNG
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+                      navigator
+                        .share({
+                          title: `${currentAccount?.name || "Church Presenter"} - Live Mobile View`,
+                          text: "Ikuti tampilan lirik dan ayat ibadah secara langsung:",
+                          url: projectorUrl,
+                        })
+                        .catch(() => copyShareText(projectorUrl, "link"));
+                    } else {
+                      copyShareText(projectorUrl, "link");
+                    }
+                  }}
+                  className="py-2.5 px-3 rounded-xl bg-[#141417] hover:bg-[#202024] border border-[#27272a] hover:border-[#cca000]/55 text-slate-100 font-bold text-[10px] uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                >
+                  <Share2 className="w-3.5 h-3.5 text-[#cca000]" />
+                  Bagikan Link
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowShareModal(false);
+                    setShowSettingsModal(true);
+                  }}
+                  className="py-2.5 px-3 rounded-xl bg-[#141417] hover:bg-[#202024] border border-[#27272a] hover:border-[#cca000]/55 text-slate-100 font-bold text-[10px] uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                >
+                  <Settings className="w-3.5 h-3.5 text-[#cca000]" />
+                  Pengaturan Sync
+                </button>
+              </div>
+
               <button
+                type="button"
                 onClick={() => setShowShareModal(false)}
-                className="w-full py-3 bg-[#f5cc00] hover:bg-[#ffd60a] text-[#000000] rounded-lg font-black text-xs uppercase tracking-widest transition-all"
+                className="w-full py-2.5 bg-[#000000] hover:bg-[#141417] border border-[#27272a] text-slate-300 rounded-xl font-bold text-[10px] uppercase tracking-widest transition-all cursor-pointer"
               >
-                Close Window
+                Tutup
               </button>
             </motion.div>
           </div>

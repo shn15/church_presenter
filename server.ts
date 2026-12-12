@@ -633,10 +633,17 @@ async function startServer() {
   }, express.static(uploadsDir));
 
   const httpServer = createServer(app);
+  httpServer.maxConnections = 2500;
+  httpServer.keepAliveTimeout = 65000;
   const io = new SocketServer(httpServer, {
     cors: {
       origin: "*",
     },
+    pingTimeout: 30000,
+    pingInterval: 15000,
+    connectTimeout: 20000,
+    maxHttpBufferSize: 5e6,
+    perMessageDeflate: false,
   });
 
   const PORT = 3000;
@@ -650,6 +657,26 @@ async function startServer() {
   const currentSlideMap = new Map<string, any>();
   const currentSettingsMap = new Map<string, any>();
   const currentShiftMap = new Map<string, any>();
+  const accountStateVersion = new Map<string, number>();
+  const countBroadcastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  const bumpAccountVersion = (accountId: string) => {
+    accountStateVersion.set(accountId, (accountStateVersion.get(accountId) || 0) + 1);
+  };
+
+  const scheduleClientCountEmit = (accountId: string) => {
+    if (countBroadcastTimers.has(accountId)) return;
+    const timer = setTimeout(() => {
+      countBroadcastTimers.delete(accountId);
+      const roomSize = io.sockets.adapter.rooms.get("room_" + accountId)?.size || 0;
+      for (const [sockId, opAcc] of operatorAccountMap.entries()) {
+        if (opAcc === accountId) {
+          io.to(sockId).emit("clients:count", roomSize);
+        }
+      }
+    }, 1500);
+    countBroadcastTimers.set(accountId, timer);
+  };
 
   const hasActiveOperatorForAccount = (accountId: string) => {
     for (const acc of operatorAccountMap.values()) {
@@ -683,13 +710,20 @@ async function startServer() {
   // GET endpoint to fetch current live output slide & settings directly (for OBS / Projector)
   app.get("/api/live-output", (req: any, res: any) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Cache-Control", "no-cache");
     const accountId = (req.query.account as string) || "acc_default";
+    const ver = accountStateVersion.get(accountId) || 0;
+    const storedOpStatus = operatorStatusMap.get(accountId);
+    const hasOp = hasActiveOperatorForAccount(accountId);
+    const etag = `W/"${accountId}-${ver}-${hasOp ? 1 : 0}-${storedOpStatus?.active ? 1 : 0}-${storedOpStatus?.isLive ? 1 : 0}"`;
+    res.setHeader("ETag", etag);
+    if (req.headers["if-none-match"] === etag) {
+      return res.status(304).end();
+    }
+
     const slide = currentSlideMap.get(accountId) || null;
     const settings = currentSettingsMap.get(accountId) || null;
     const syncRoomId = accountSyncRoomMap.get(accountId) || null;
-    const storedOpStatus = operatorStatusMap.get(accountId);
-    const hasOp = hasActiveOperatorForAccount(accountId);
     const isFreshStored = Boolean(storedOpStatus && Date.now() - storedOpStatus.ts < 45000);
     const operatorStatus = hasOp
       ? {
@@ -725,8 +759,10 @@ async function startServer() {
   app.post("/api/live-output", (req: any, res: any) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     const accountId = (req.body?.accountId as string) || (req.query.account as string) || "acc_default";
+    let changed = false;
     if (typeof req.body?.syncRoomId === "string" && req.body.syncRoomId.trim()) {
       accountSyncRoomMap.set(accountId, req.body.syncRoomId.trim());
+      changed = true;
     }
     if (req.body?.operatorStatus && typeof req.body.operatorStatus.active === "boolean") {
       const pendingTimer = operatorDisconnectTimers.get(accountId);
@@ -734,19 +770,24 @@ async function startServer() {
         clearTimeout(pendingTimer);
         operatorDisconnectTimers.delete(accountId);
       }
+      const prevStatus = operatorStatusMap.get(accountId);
       const statusPayload = {
         active: Boolean(req.body.operatorStatus.active),
         isLive: req.body.operatorStatus.active ? req.body.operatorStatus.isLive !== false : false,
         ts: Date.now(),
       };
       operatorStatusMap.set(accountId, statusPayload);
-      io.to("room_" + accountId).emit("operator:status", statusPayload);
+      if (!prevStatus || prevStatus.active !== statusPayload.active || prevStatus.isLive !== statusPayload.isLive) {
+        io.to("room_" + accountId).emit("operator:status", statusPayload);
+        changed = true;
+      }
     }
     if (req.body?.slide) {
       const existingSlide = currentSlideMap.get(accountId);
       if (shouldAcceptMonotonicUpdate(existingSlide, req.body.slide)) {
         currentSlideMap.set(accountId, req.body.slide);
         io.to("room_" + accountId).emit("slide:update", req.body.slide);
+        changed = true;
       }
     }
     if (req.body?.settings) {
@@ -754,8 +795,10 @@ async function startServer() {
       if (shouldAcceptMonotonicUpdate(existingSettings, req.body.settings)) {
         currentSettingsMap.set(accountId, req.body.settings);
         io.to("room_" + accountId).emit("settings:update", req.body.settings);
+        changed = true;
       }
     }
+    if (changed) bumpAccountVersion(accountId);
     return res.json({ ok: true });
   });
 
@@ -2916,9 +2959,14 @@ ${text}
     // Handle client joining account-specific socket room
     socket.on("join:account", ({ accountId }: { accountId?: string }) => {
       const targetAccount = accountId || "acc_default";
-      socket.leave("room_" + clientAccountId);
+      const prevAcc = clientAccountId;
+      socket.leave("room_" + prevAcc);
       clientAccountId = targetAccount;
       socket.join("room_" + clientAccountId);
+      if (prevAcc !== clientAccountId) {
+        scheduleClientCountEmit(prevAcc);
+      }
+      scheduleClientCountEmit(clientAccountId);
       if (activeOperators.has(socket.id)) {
         operatorAccountMap.set(socket.id, clientAccountId);
       }
@@ -2968,9 +3016,6 @@ ${text}
     // Default join room_acc_default
     socket.join("room_acc_default");
 
-    // Emit initial count
-    io.emit("clients:count", io.engine.clientsCount);
-
     socket.on("register:operator", (data?: { accountId?: string; isLive?: boolean }) => {
       const accId = data?.accountId || clientAccountId;
       const pendingTimer = operatorDisconnectTimers.get(accId);
@@ -2986,7 +3031,9 @@ ${text}
         ts: Date.now(),
       };
       operatorStatusMap.set(accId, statusPayload);
+      bumpAccountVersion(accId);
       io.to("room_" + accId).emit("operator:status", statusPayload);
+      scheduleClientCountEmit(accId);
     });
 
     socket.on("operator:status", (data: { accountId?: string; active?: boolean; isLive?: boolean }) => {
@@ -3004,13 +3051,17 @@ ${text}
         activeOperators.delete(socket.id);
         operatorAccountMap.delete(socket.id);
       }
+      const prevStatus = operatorStatusMap.get(accId);
       const statusPayload = {
         active: isOpActive,
         isLive: isOpActive ? data?.isLive !== false : false,
         ts: Date.now(),
       };
       operatorStatusMap.set(accId, statusPayload);
-      io.to("room_" + accId).emit("operator:status", statusPayload);
+      if (!prevStatus || prevStatus.active !== statusPayload.active || prevStatus.isLive !== statusPayload.isLive) {
+        bumpAccountVersion(accId);
+        io.to("room_" + accId).emit("operator:status", statusPayload);
+      }
     });
 
     socket.on("slide:change", (data: any) => {
@@ -3021,6 +3072,7 @@ ${text}
         return;
       }
       currentSlideMap.set(accId, slide);
+      bumpAccountVersion(accId);
       io.to("room_" + accId).emit("slide:update", slide);
     });
 
@@ -3032,6 +3084,7 @@ ${text}
         return;
       }
       currentSettingsMap.set(accId, settings);
+      bumpAccountVersion(accId);
       io.to("room_" + accId).emit("settings:update", settings);
     });
 
@@ -3039,29 +3092,31 @@ ${text}
       const accId = data?.accountId || clientAccountId;
       const shift = data?.shift !== undefined ? data.shift : data;
       currentShiftMap.set(accId, shift);
+      bumpAccountVersion(accId);
       io.to("room_" + accId).emit("shift:update", shift);
     });
 
     socket.on("disconnect", () => {
+      const leftAcc = operatorAccountMap.get(socket.id) || clientAccountId;
       if (activeOperators.has(socket.id)) {
-        const opAcc = operatorAccountMap.get(socket.id) || clientAccountId;
         activeOperators.delete(socket.id);
         operatorAccountMap.delete(socket.id);
-        if (!hasActiveOperatorForAccount(opAcc)) {
-          const prevTimer = operatorDisconnectTimers.get(opAcc);
+        if (!hasActiveOperatorForAccount(leftAcc)) {
+          const prevTimer = operatorDisconnectTimers.get(leftAcc);
           if (prevTimer) clearTimeout(prevTimer);
           const timer = setTimeout(() => {
-            operatorDisconnectTimers.delete(opAcc);
-            if (!isOperatorConsideredActive(opAcc)) {
+            operatorDisconnectTimers.delete(leftAcc);
+            if (!isOperatorConsideredActive(leftAcc)) {
               const offlineStatus = { active: false, isLive: false, ts: Date.now() };
-              operatorStatusMap.set(opAcc, offlineStatus);
-              io.to("room_" + opAcc).emit("operator:status", offlineStatus);
+              operatorStatusMap.set(leftAcc, offlineStatus);
+              bumpAccountVersion(leftAcc);
+              io.to("room_" + leftAcc).emit("operator:status", offlineStatus);
             }
           }, 3000);
-          operatorDisconnectTimers.set(opAcc, timer);
+          operatorDisconnectTimers.set(leftAcc, timer);
         }
       }
-      io.emit("clients:count", io.engine.clientsCount);
+      scheduleClientCountEmit(leftAcc);
     });
   });
 

@@ -284,7 +284,7 @@ export default function Gateway() {
           <h2 className="text-2xl md:text-4xl font-black text-slate-50 tracking-tight leading-none mb-3 uppercase">
             Sistem Presentasi Gereja
           </h2>
-          <p className="text-xs md:text-sm text-slate-300/85 max-w-xl mx-auto leading-relaxed font-mono font-normal no-underline">
+          <p className="text-xs md:text-sm text-slate-300/85 max-w-xl mx-auto leading-relaxed font-['JetBrains_Mono',monospace] font-normal no-underline">
             Sistem dikembangkan untuk mempermudah pelayanan di gereja. Dengan menampilkan lirik lagu, nats alkitab, dan lainnya ke dalam proyektor serta memadukan berbagai fitur lainnya yang disediakan oleh pengembang.
           </p>
         </motion.div>

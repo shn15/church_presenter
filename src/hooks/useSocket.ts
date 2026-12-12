@@ -88,6 +88,7 @@ export const useSocket = (explicitAccountId?: string) => {
 
   const [socket, setSocket] = useState<Socket | null>(null);
   const [clientCount, setClientCount] = useState(0);
+  const [cloudConnectedCount, setCloudConnectedCount] = useState(0);
   const [mediaUpdateTick, setMediaUpdateTick] = useState(0);
   const cloudRef = useRef<CloudSyncClient | null>(null);
   const socketRef = useRef<Socket | null>(null);
@@ -365,6 +366,9 @@ export const useSocket = (explicitAccountId?: string) => {
       onMediaReceived: () => {
         setMediaUpdateTick((t) => t + 1);
       },
+      onConnectionChange: (count) => {
+        setCloudConnectedCount(count);
+      },
     });
     cloudRef.current = cloud;
 
@@ -555,13 +559,16 @@ export const useSocket = (explicitAccountId?: string) => {
         try {
           const res = await fetch(
             `${apiBase}/api/live-output?account=${encodeURIComponent(targetAccountId)}`,
-            { cache: "no-store" }
+            { cache: "no-cache" }
           );
           if (res.status === 404) {
             backendMissing = true;
             if (!targetServerUrl) {
               markBackendUnavailable();
             }
+            return;
+          }
+          if (res.status === 304) {
             return;
           }
           const ct = res.headers.get("content-type") || "";
@@ -589,11 +596,12 @@ export const useSocket = (explicitAccountId?: string) => {
         } finally {
           isFetchingSnapshot = false;
           if (!pollStopped && !backendMissing) {
+            const jitter = Math.floor(Math.random() * 900);
             const nextDelay = !socketRef.current?.connected
-              ? 450
+              ? 1400 + jitter
               : isObsView
-                ? 1100
-                : 2500;
+                ? 1200
+                : 15000 + jitter * 4;
             pollTimeout = window.setTimeout(() => {
               void fetchLiveSnapshot(false);
             }, nextDelay);
@@ -631,7 +639,7 @@ export const useSocket = (explicitAccountId?: string) => {
         document.addEventListener("visibilitychange", handleVisibilityOrFocus);
       }
 
-      [1500, 4000, 7500].forEach((delay) => {
+      [900, 2800, 6000].forEach((delay) => {
         const t = window.setTimeout(() => {
           const cur = currentOperatorStatusRef.current;
           if (!pollStopped && (cur === null || !cur.active)) {
@@ -936,6 +944,8 @@ export const useSocket = (explicitAccountId?: string) => {
       currentSlide,
       changeSlide,
       clientCount,
+      cloudConnectedCount,
+      syncRoomId,
       currentShift,
       updateShift,
       accountId: targetAccountId,
@@ -953,6 +963,8 @@ export const useSocket = (explicitAccountId?: string) => {
       currentSlide,
       changeSlide,
       clientCount,
+      cloudConnectedCount,
+      syncRoomId,
       currentShift,
       updateShift,
       targetAccountId,

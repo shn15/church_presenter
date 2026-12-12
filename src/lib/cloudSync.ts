@@ -28,9 +28,10 @@ export interface SyncedSettings {
 }
 
 const MQTT_BROKERS = [
-  "wss://broker.emqx.io:8884/mqtt",
+  "wss://broker.emqx.io:8084/mqtt",
   "wss://broker.hivemq.com:8884/mqtt",
-  "wss://test.mosquitto.org:8081/mqtt",
+  "wss://mqtt.eclipseprojects.io:443/mqtt",
+  "wss://test.mosquitto.org:8081",
 ];
 
 function hashString(str: string): string {
@@ -105,6 +106,7 @@ export interface OperatorStatus {
   ts: number;
   senderId?: string;
   replyTo?: string;
+  replyToIds?: string[];
   explicitOffline?: boolean;
 }
 
@@ -114,7 +116,10 @@ interface CloudSyncCallbacks {
   onSettings?: (settings: SyncedSettings, ts: number) => void;
   onOperatorStatus?: (status: OperatorStatus) => void;
   onMediaReceived?: (mediaPath: string) => void;
+  onConnectionChange?: (connectedBrokerCount: number) => void;
 }
+
+const MAX_CONCURRENT_WEBRTC = 4;
 
 export class CloudSyncClient {
   private roomId: string;
@@ -129,17 +134,23 @@ export class CloudSyncClient {
   private lastShiftTs = 0;
   private lastSettingsTs = 0;
   private lastStatusTs = 0;
+  private lastConnectedCount = -1;
+  private hasReceivedInitialSlide = false;
   private recentPingIds: Set<string> = new Set();
   private seenIncomingPingIds: Set<string> = new Set();
-  private seenMediaReqIds: Map<string, number> = new Map();
+  private pendingReplyPingIds: Set<string> = new Set();
+  private pingBatchTimer: number | null = null;
+  private seenMediaReqKeys: Map<string, number> = new Map();
   private lastActiveSenderId = "";
   private currentStatus: OperatorStatus | null = null;
+  private lastPublishedStateKey = "";
   private lastPublishedSlide: Slide | null = null;
   private lastPublishedSettings: SyncedSettings | null = null;
   private lastPublishedShift: Shift | null = null;
 
   private requestedMedia = new Map<string, number>();
   private queuedMediaRequests = new Set<string>();
+  private mediaJitterTimers = new Map<string, number>();
   private incomingChunks = new Map<
     string,
     {
@@ -152,7 +163,7 @@ export class CloudSyncClient {
     }
   >();
   private peerConnections = new Map<string, RTCPeerConnection>();
-  private backupTimer: number | null = null;
+  private backupTimers: number[] = [];
   private pendingOfflineTimer: number | null = null;
   private onlineListener: (() => void) | null = null;
 
@@ -178,6 +189,22 @@ export class CloudSyncClient {
 
   private get prefix() {
     return `churchpresenter/v2/${this.roomId}`;
+  }
+
+  public getConnectedBrokerCount(): number {
+    let count = 0;
+    for (const c of this.clients.values()) {
+      if (c.connected) count += 1;
+    }
+    return count;
+  }
+
+  private emitConnectionChange() {
+    const count = this.getConnectedBrokerCount();
+    if (count !== this.lastConnectedCount) {
+      this.lastConnectedCount = count;
+      this.callbacks.onConnectionChange?.(count);
+    }
   }
 
   private isAnyBrokerConnected(): boolean {
@@ -206,39 +233,55 @@ export class CloudSyncClient {
     if (typeof navigator !== "undefined" && navigator.onLine === false) {
       return;
     }
-    // Connect to the top 2 public WSS brokers in parallel so Operator & Mobile Share
-    // never get stranded on mismatched brokers when one broker drops or is throttled.
+
+    // Operator connects across EMQX (8084), HiveMQ (8884), and Eclipse (443)
+    // so even strict church/campus firewalls blocking non-443 ports stay reachable.
     this.connectBroker(0);
     this.connectBroker(1);
-
-    if (this.backupTimer !== null) {
-      window.clearTimeout(this.backupTimer);
+    if (this.isOperatorMode) {
+      this.connectBroker(2);
     }
-    this.backupTimer = window.setTimeout(() => {
-      this.backupTimer = null;
-      if (this.destroyed) return;
-      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-      const bothConnected =
-        Boolean(this.clients.get(0)?.connected) &&
-        Boolean(this.clients.get(1)?.connected);
-      const gotActiveStatus = Boolean(this.lastActiveSenderId);
-      if (!bothConnected || (!this.isOperatorMode && !gotActiveStatus)) {
-        this.connectBroker(2);
-      }
-    }, 3500);
+
+    this.backupTimers.forEach((t) => window.clearTimeout(t));
+    this.backupTimers = [];
+
+    if (!this.isOperatorMode) {
+      // Staggered port-443 fallback if primary WSS ports are slow or blocked by router
+      const t443 = window.setTimeout(() => {
+        if (this.destroyed) return;
+        if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+        if (!this.lastActiveSenderId || !this.isAnyBrokerConnected()) {
+          this.connectBroker(2);
+        }
+      }, 1800);
+      const tBackup = window.setTimeout(() => {
+        if (this.destroyed) return;
+        if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+        if (!this.lastActiveSenderId || !this.isAnyBrokerConnected()) {
+          this.connectBroker(3);
+        }
+      }, 4200);
+      this.backupTimers.push(t443, tBackup);
+    } else {
+      const tBackupOp = window.setTimeout(() => {
+        if (this.destroyed) return;
+        if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+        if (this.getConnectedBrokerCount() < 2) {
+          this.connectBroker(3);
+        }
+      }, 4000);
+      this.backupTimers.push(tBackupOp);
+    }
   }
 
   private ensureConnected() {
     if (this.destroyed || typeof window === "undefined") return;
     if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-    if (!this.clients.has(0)) {
-      this.connectBroker(0);
-    }
-    if (!this.clients.has(1)) {
-      this.connectBroker(1);
-    }
-    if (!this.isAnyBrokerConnected() && !this.clients.has(2)) {
-      this.connectBroker(2);
+    if (!this.clients.has(0)) this.connectBroker(0);
+    if (!this.clients.has(1)) this.connectBroker(1);
+    if (!this.isAnyBrokerConnected()) {
+      if (!this.clients.has(2)) this.connectBroker(2);
+      if (!this.clients.has(3)) this.connectBroker(3);
     }
   }
 
@@ -247,16 +290,15 @@ export class CloudSyncClient {
     if (typeof navigator !== "undefined" && navigator.onLine === false) return;
     const brokerUrl = MQTT_BROKERS[brokerIndex];
     if (!brokerUrl) return;
-    const existing = this.clients.get(brokerIndex);
-    if (existing) return;
+    if (this.clients.has(brokerIndex)) return;
 
     try {
       const client = mqtt.connect(brokerUrl, {
         clientId: `${this.clientId}_b${brokerIndex}_${Date.now().toString(36)}`,
         clean: true,
         reconnectPeriod: 4500,
-        connectTimeout: 7000,
-        keepalive: 20,
+        connectTimeout: 6500,
+        keepalive: 25,
         ...(this.isOperatorMode
           ? {
               will: {
@@ -278,6 +320,7 @@ export class CloudSyncClient {
 
       client.on("connect", () => {
         if (this.destroyed) return;
+        this.emitConnectionChange();
         const topics = [
           `${this.prefix}/slide`,
           `${this.prefix}/shift`,
@@ -289,12 +332,14 @@ export class CloudSyncClient {
         if (this.isOperatorMode) {
           topics.push(`${this.prefix}/media-req`);
           topics.push(`${this.prefix}/ping`);
+        } else {
+          topics.push(`${this.prefix}/pong/${this.clientId}`);
         }
-        client.subscribe(topics, { qos: 1 }, () => {
+        client.subscribe(topics, { qos: this.isOperatorMode ? 1 : 0 }, () => {
           if (this.destroyed) return;
           this.subscribedAtByBroker.set(brokerIndex, Date.now());
           if (this.isOperatorMode && this.currentStatus) {
-            this.publishOperatorStatusToClient(client, this.currentStatus);
+            this.publishOperatorStatusToClient(client, this.currentStatus, 1);
           } else if (!this.isOperatorMode) {
             this.pingOperator();
           }
@@ -321,31 +366,39 @@ export class CloudSyncClient {
       });
 
       client.on("error", () => {
-        if (!this.destroyed && brokerIndex !== 2 && !this.clients.has(2)) {
-          this.connectBroker(2);
+        this.emitConnectionChange();
+        if (!this.destroyed) {
+          if (!this.clients.has(2)) this.connectBroker(2);
+          else if (!this.clients.has(3)) this.connectBroker(3);
         }
       });
 
       client.on("close", () => {
-        if (!this.destroyed && brokerIndex !== 2 && !this.isAnyBrokerConnected() && !this.clients.has(2)) {
-          this.connectBroker(2);
+        this.emitConnectionChange();
+        if (!this.destroyed && !this.isAnyBrokerConnected()) {
+          if (!this.clients.has(2)) this.connectBroker(2);
+          else if (!this.clients.has(3)) this.connectBroker(3);
         }
       });
+
+      client.on("offline", () => {
+        this.emitConnectionChange();
+      });
     } catch {
-      if (brokerIndex !== 2 && !this.clients.has(2)) {
-        this.connectBroker(2);
-      }
+      if (!this.clients.has(2)) this.connectBroker(2);
+      else if (!this.clients.has(3)) this.connectBroker(3);
     }
   }
 
   private publishOperatorStatusToClient(
     client: MqttClient,
-    status: OperatorStatus
+    status: OperatorStatus,
+    qos: 0 | 1 = 0
   ) {
     if (!client.connected) return;
     try {
       client.publish(`${this.prefix}/status`, JSON.stringify(status), {
-        qos: status.active ? 1 : 0,
+        qos,
         retain: true,
       });
     } catch {}
@@ -356,6 +409,101 @@ export class CloudSyncClient {
       window.clearTimeout(this.pendingOfflineTimer);
       this.pendingOfflineTimer = null;
     }
+  }
+
+  private acceptIncomingStatus(
+    data: any,
+    isDirectReply: boolean,
+    isRetained: boolean,
+    subscribedAt: number
+  ) {
+    if (!data || typeof data.active !== "boolean") return;
+    const ts = typeof data.ts === "number" ? data.ts : Date.now();
+    const isLivePushAfterSubscribe =
+      subscribedAt > 0 && Date.now() - subscribedAt > 1500;
+    const senderChanged = Boolean(
+      data.senderId && data.senderId !== this.lastActiveSenderId
+    );
+
+    if (!isDirectReply && isRetained && !isLivePushAfterSubscribe) {
+      return;
+    }
+
+    if (data.active) {
+      this.clearPendingOffline();
+      if (data.senderId) {
+        this.lastActiveSenderId = data.senderId;
+      }
+      if (ts >= this.lastStatusTs || isDirectReply || senderChanged) {
+        this.lastStatusTs = ts;
+        this.callbacks.onOperatorStatus?.({
+          active: true,
+          isLive: data.isLive !== false,
+          ts,
+          senderId: data.senderId,
+          replyTo: data.replyTo,
+        });
+      }
+    } else {
+      if (
+        this.lastActiveSenderId &&
+        data.senderId &&
+        data.senderId !== this.lastActiveSenderId
+      ) {
+        return;
+      }
+
+      const emitOffline = () => {
+        this.pendingOfflineTimer = null;
+        if (this.destroyed) return;
+        this.lastStatusTs = Math.max(this.lastStatusTs, ts);
+        this.callbacks.onOperatorStatus?.({
+          active: false,
+          isLive: false,
+          ts,
+          senderId: data.senderId,
+          replyTo: data.replyTo,
+          explicitOffline: Boolean(data.explicitOffline),
+        });
+      };
+
+      if (data.explicitOffline) {
+        this.clearPendingOffline();
+        emitOffline();
+      } else if (typeof window !== "undefined") {
+        if (this.pendingOfflineTimer === null) {
+          this.pingOperator();
+          this.pendingOfflineTimer = window.setTimeout(emitOffline, 2500);
+        }
+      } else {
+        emitOffline();
+      }
+    }
+  }
+
+  private flushBatchedPingReplies() {
+    this.pingBatchTimer = null;
+    if (this.destroyed || !this.isOperatorMode || !this.currentStatus) return;
+    if (this.pendingReplyPingIds.size === 0) return;
+
+    const replyIds = Array.from(this.pendingReplyPingIds).slice(-40);
+    this.pendingReplyPingIds.clear();
+
+    const ts = Date.now();
+    this.lastStatusTs = ts;
+    const payload: OperatorStatus = {
+      active: this.currentStatus.active,
+      isLive: this.currentStatus.isLive,
+      ts,
+      senderId: this.clientId,
+      replyTo: replyIds[replyIds.length - 1],
+      ...(replyIds.length > 1 ? { replyToIds: replyIds } : {}),
+    };
+    this.currentStatus = payload;
+    this.publishAll(`${this.prefix}/status`, JSON.stringify(payload), {
+      qos: 0,
+      retain: true,
+    });
   }
 
   private async handleMessage(
@@ -370,6 +518,7 @@ export class CloudSyncClient {
       const ts = typeof data.ts === "number" ? data.ts : Date.now();
       if (ts >= this.lastSlideTs && data.senderId !== this.clientId) {
         this.lastSlideTs = ts;
+        this.hasReceivedInitialSlide = true;
         this.callbacks.onSlide?.(data.slide, ts);
       }
       return;
@@ -393,78 +542,48 @@ export class CloudSyncClient {
       return;
     }
 
-    if (topic === `${p}/status` && data && typeof data.active === "boolean") {
+    if (topic === `${p}/pong/${this.clientId}` && data) {
       if (data.senderId === this.clientId) return;
       const ts = typeof data.ts === "number" ? data.ts : Date.now();
-      const isDirectReply = Boolean(
+      if (data.settings && ts >= this.lastSettingsTs) {
+        this.lastSettingsTs = ts;
+        this.callbacks.onSettings?.(data.settings, ts);
+      }
+      if (data.shift && ts >= this.lastShiftTs) {
+        this.lastShiftTs = ts;
+        this.callbacks.onShift?.(data.shift, ts);
+      }
+      if (data.slide && ts >= this.lastSlideTs) {
+        this.lastSlideTs = ts;
+        this.hasReceivedInitialSlide = true;
+        this.callbacks.onSlide?.(data.slide, ts);
+      }
+      if (data.status) {
+        this.acceptIncomingStatus(
+          { ...data.status, senderId: data.senderId || data.status.senderId, replyTo: data.replyTo },
+          true,
+          false,
+          this.subscribedAtByBroker.get(brokerIndex) || Date.now()
+        );
+      }
+      return;
+    }
+
+    if (topic === `${p}/status` && data && typeof data.active === "boolean") {
+      if (data.senderId === this.clientId) return;
+      const matchesSingle = Boolean(
         data.replyTo && this.recentPingIds.has(data.replyTo)
       );
-      const subscribedAt = this.subscribedAtByBroker.get(brokerIndex) || 0;
-      const isLivePushAfterSubscribe =
-        subscribedAt > 0 && Date.now() - subscribedAt > 1500;
-      const senderChanged = Boolean(
-        data.senderId && data.senderId !== this.lastActiveSenderId
+      const matchesBatch = Boolean(
+        Array.isArray(data.replyToIds) &&
+          data.replyToIds.some((id: string) => this.recentPingIds.has(id))
       );
-
-      // Ignore initial retained flush (both active and stale offline LWT) unless it's a direct ping reply,
-      // a non-retained live message pushed after subscribe, or arrived after the retained flush window.
-      if (!isDirectReply && isRetained && !isLivePushAfterSubscribe) {
-        return;
-      }
-
-      if (data.active) {
-        this.clearPendingOffline();
-        if (data.senderId) {
-          this.lastActiveSenderId = data.senderId;
-        }
-        if (ts >= this.lastStatusTs || isDirectReply || senderChanged) {
-          this.lastStatusTs = ts;
-          this.callbacks.onOperatorStatus?.({
-            active: true,
-            isLive: data.isLive !== false,
-            ts,
-            senderId: data.senderId,
-            replyTo: data.replyTo,
-          });
-        }
-      } else {
-        // Ignore LWT / unload from an older or different operator tab when a newer sender is active
-        if (
-          this.lastActiveSenderId &&
-          data.senderId &&
-          data.senderId !== this.lastActiveSenderId
-        ) {
-          return;
-        }
-
-        const emitOffline = () => {
-          this.pendingOfflineTimer = null;
-          if (this.destroyed) return;
-          this.lastStatusTs = Math.max(this.lastStatusTs, ts);
-          this.callbacks.onOperatorStatus?.({
-            active: false,
-            isLive: false,
-            ts,
-            senderId: data.senderId,
-            replyTo: data.replyTo,
-            explicitOffline: Boolean(data.explicitOffline),
-          });
-        };
-
-        if (data.explicitOffline) {
-          this.clearPendingOffline();
-          emitOffline();
-        } else if (typeof window !== "undefined") {
-          // Verify via quick ping across all connected brokers before flipping offline
-          // (protects against transient LWT on a single broker when Operator is alive on another).
-          if (this.pendingOfflineTimer === null) {
-            this.pingOperator();
-            this.pendingOfflineTimer = window.setTimeout(emitOffline, 2500);
-          }
-        } else {
-          emitOffline();
-        }
-      }
+      this.acceptIncomingStatus(
+        data,
+        matchesSingle || matchesBatch,
+        isRetained,
+        this.subscribedAtByBroker.get(brokerIndex) || 0
+      );
       return;
     }
 
@@ -473,27 +592,58 @@ export class CloudSyncClient {
       if (pingId) {
         if (this.seenIncomingPingIds.has(pingId)) return;
         this.seenIncomingPingIds.add(pingId);
-        if (this.seenIncomingPingIds.size > 30) {
+        if (this.seenIncomingPingIds.size > 200) {
           const oldest = this.seenIncomingPingIds.values().next().value;
           if (oldest) this.seenIncomingPingIds.delete(oldest);
         }
       }
+
       if (this.currentStatus) {
-        this.publishOperatorStatus(
-          {
+        // Coalesce global status acknowledgements so hundreds of concurrent viewers never trigger a broadcast storm
+        if (pingId) {
+          this.pendingReplyPingIds.add(pingId);
+          if (typeof window !== "undefined") {
+            if (this.pingBatchTimer === null) {
+              this.pingBatchTimer = window.setTimeout(() => {
+                this.flushBatchedPingReplies();
+              }, 90);
+            }
+          } else {
+            this.flushBatchedPingReplies();
+          }
+        } else {
+          this.publishOperatorStatus({
             active: this.currentStatus.active,
             isLive: this.currentStatus.isLive,
-          },
-          pingId || undefined
-        );
-        if (this.lastPublishedSettings) {
-          this.publishSettings(this.lastPublishedSettings);
+          });
         }
-        if (this.lastPublishedShift) {
-          this.publishShift(this.lastPublishedShift);
-        }
-        if (this.currentStatus.active && this.lastPublishedSlide) {
-          this.publishSlide(this.lastPublishedSlide);
+
+        // Send slide/settings/shift ONLY as unicast to the specific requesting device (never globally to 500 viewers!)
+        if (data?.needSync && data?.requesterId) {
+          const client = this.clients.get(brokerIndex);
+          if (client?.connected) {
+            try {
+              client.publish(
+                `${p}/pong/${data.requesterId}`,
+                JSON.stringify({
+                  senderId: this.clientId,
+                  replyTo: pingId || undefined,
+                  ts: Date.now(),
+                  status: {
+                    active: this.currentStatus.active,
+                    isLive: this.currentStatus.isLive,
+                    ts: Date.now(),
+                  },
+                  ...(this.lastPublishedSettings ? { settings: this.lastPublishedSettings } : {}),
+                  ...(this.lastPublishedShift ? { shift: this.lastPublishedShift } : {}),
+                  ...(this.currentStatus.active && this.lastPublishedSlide
+                    ? { slide: this.lastPublishedSlide }
+                    : {}),
+                }),
+                { qos: 0, retain: false }
+              );
+            } catch {}
+          }
         }
       }
       return;
@@ -501,11 +651,13 @@ export class CloudSyncClient {
 
     if (topic === `${p}/media-req` && this.isOperatorMode && data?.url) {
       if (data.requesterId === this.clientId) return;
-      const reqKey = data.requestId || `${data.requesterId}:${data.url}`;
-      const lastSeen = this.seenMediaReqIds.get(reqKey) || 0;
-      if (Date.now() - lastSeen < 8000) return;
-      this.seenMediaReqIds.set(reqKey, Date.now());
-      await this.serveMediaRequest(data);
+      const cleanPath = extractMediaPath(data.path || data.url);
+      const pathHash = hashString(cleanPath);
+      const lastServed = this.seenMediaReqKeys.get(pathHash) || 0;
+      // Deduplicate identical media requests across hundreds of concurrent users (10s window)
+      if (Date.now() - lastServed < 10000) return;
+      this.seenMediaReqKeys.set(pathHash, Date.now());
+      await this.serveMediaRequest(data, pathHash);
       return;
     }
 
@@ -526,6 +678,10 @@ export class CloudSyncClient {
   ) {
     const ts = Date.now();
     this.lastStatusTs = ts;
+    const nextStateKey = `${status.active}:${status.isLive}:${Boolean(status.explicitOffline)}`;
+    const stateChanged = nextStateKey !== this.lastPublishedStateKey;
+    this.lastPublishedStateKey = nextStateKey;
+
     const payload: OperatorStatus = {
       active: status.active,
       isLive: status.isLive,
@@ -536,7 +692,7 @@ export class CloudSyncClient {
     };
     this.currentStatus = payload;
     this.publishAll(`${this.prefix}/status`, JSON.stringify(payload), {
-      qos: status.active ? 1 : 0,
+      qos: stateChanged && status.active ? 1 : 0,
       retain: true,
     });
   }
@@ -552,7 +708,12 @@ export class CloudSyncClient {
     }
     this.publishAll(
       `${this.prefix}/ping`,
-      JSON.stringify({ requesterId: this.clientId, pingId, ts: Date.now() }),
+      JSON.stringify({
+        requesterId: this.clientId,
+        pingId,
+        needSync: !this.hasReceivedInitialSlide,
+        ts: Date.now(),
+      }),
       { qos: 0 }
     );
   }
@@ -603,28 +764,44 @@ export class CloudSyncClient {
 
     const lastReq = this.requestedMedia.get(cleanPath) || 0;
     if (Date.now() - lastReq < 15000) return;
+    if (this.mediaJitterTimers.has(cleanPath)) return;
 
-    this.requestedMedia.set(cleanPath, Date.now());
-    const requestId = `req_${hashString(cleanPath)}_${this.clientId}`;
+    const sendNow = () => {
+      this.mediaJitterTimers.delete(cleanPath);
+      if (this.destroyed || !this.isAnyBrokerConnected()) return;
+      this.requestedMedia.set(cleanPath, Date.now());
+      const sharedId = `shared_${hashString(cleanPath)}`;
+      this.publishAll(
+        `${this.prefix}/media-req`,
+        JSON.stringify({
+          requestId: sharedId,
+          url,
+          path: cleanPath,
+          requesterId: this.clientId,
+        }),
+        { qos: 0 }
+      );
+    };
 
-    this.publishAll(
-      `${this.prefix}/media-req`,
-      JSON.stringify({
-        requestId,
-        url,
-        path: cleanPath,
-        requesterId: this.clientId,
-      }),
-      { qos: 1 }
-    );
+    if (!this.isOperatorMode && typeof window !== "undefined") {
+      // Spread simultaneous media requests from hundreds of phones over ~120-900ms
+      const jitter = 120 + Math.floor(Math.random() * 780);
+      const t = window.setTimeout(sendNow, jitter);
+      this.mediaJitterTimers.set(cleanPath, t);
+    } else {
+      sendNow();
+    }
   }
 
-  private async serveMediaRequest(req: {
-    requestId: string;
-    url: string;
-    path: string;
-    requesterId: string;
-  }) {
+  private async serveMediaRequest(
+    req: {
+      requestId: string;
+      url: string;
+      path: string;
+      requesterId: string;
+    },
+    sharedTopicKey: string
+  ) {
     if (!this.isAnyBrokerConnected()) return;
     const cleanPath = extractMediaPath(req.path || req.url);
     let item = await findMediaByUrl(cleanPath);
@@ -663,12 +840,14 @@ export class CloudSyncClient {
         const b64 = arrayBufferToBase64(buffer);
         const chunkLen = 48000;
         const total = Math.ceil(b64.length / chunkLen);
+        // Broadcast ONCE to a shared topic so all waiting phones receive it together
+        const broadcastId = `shared_${sharedTopicKey}`;
         for (let i = 0; i < total; i++) {
           if (this.destroyed || !this.isAnyBrokerConnected()) break;
           this.publishAll(
-            `${this.prefix}/media-chunk/${req.requestId}`,
+            `${this.prefix}/media-chunk/${broadcastId}`,
             JSON.stringify({
-              requestId: req.requestId,
+              requestId: broadcastId,
               path: cleanPath,
               name: item.name,
               mime: item.type || (isVid ? "video/mp4" : "image/jpeg"),
@@ -678,7 +857,7 @@ export class CloudSyncClient {
               chunk: b64.slice(i * chunkLen, (i + 1) * chunkLen),
               senderId: this.clientId,
             }),
-            { qos: 1 }
+            { qos: 0 }
           );
           if (i % 5 === 4) {
             await new Promise((r) => setTimeout(r, 35));
@@ -688,8 +867,12 @@ export class CloudSyncClient {
       } catch {}
     }
 
-    if (typeof RTCPeerConnection !== "undefined") {
-      void this.sendBinaryViaWebRTC(req.requestId, req.requesterId, cleanPath, item, mediaKind);
+    if (
+      typeof RTCPeerConnection !== "undefined" &&
+      this.peerConnections.size < MAX_CONCURRENT_WEBRTC
+    ) {
+      const webrtcId = `${req.requestId}_${req.requesterId}`;
+      void this.sendBinaryViaWebRTC(webrtcId, req.requesterId, cleanPath, item, mediaKind);
     }
   }
 
@@ -742,6 +925,23 @@ export class CloudSyncClient {
       });
       this.peerConnections.set(requestId, pc);
 
+      const cleanupPc = () => {
+        try {
+          pc.close();
+        } catch {}
+        this.peerConnections.delete(requestId);
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (
+          pc.connectionState === "failed" ||
+          pc.connectionState === "closed" ||
+          pc.connectionState === "disconnected"
+        ) {
+          cleanupPc();
+        }
+      };
+
       const dc = pc.createDataChannel("media");
       dc.binaryType = "arraybuffer";
 
@@ -769,7 +969,10 @@ export class CloudSyncClient {
           if (dc.readyState === "open") {
             dc.send(JSON.stringify({ done: true }));
           }
-        } catch {}
+          setTimeout(cleanupPc, 1500);
+        } catch {
+          cleanupPc();
+        }
       };
 
       pc.onicecandidate = (ev) => {
@@ -898,10 +1101,16 @@ export class CloudSyncClient {
     }
     this.destroyed = true;
     this.clearPendingOffline();
-    if (this.backupTimer !== null && typeof window !== "undefined") {
-      window.clearTimeout(this.backupTimer);
-      this.backupTimer = null;
+    if (this.pingBatchTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(this.pingBatchTimer);
+      this.pingBatchTimer = null;
     }
+    if (typeof window !== "undefined") {
+      this.backupTimers.forEach((t) => window.clearTimeout(t));
+      this.mediaJitterTimers.forEach((t) => window.clearTimeout(t));
+    }
+    this.backupTimers = [];
+    this.mediaJitterTimers.clear();
     if (this.onlineListener && typeof window !== "undefined") {
       window.removeEventListener("online", this.onlineListener);
       this.onlineListener = null;
@@ -919,5 +1128,6 @@ export class CloudSyncClient {
     }
     this.clients.clear();
     this.subscribedAtByBroker.clear();
+    this.emitConnectionChange();
   }
 }
