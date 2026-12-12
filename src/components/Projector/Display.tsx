@@ -8,7 +8,7 @@ import { Html5Qrcode } from "html5-qrcode";
 import { extractMediaPath, getAllMedia } from "../../lib/indexedDbMedia";
 import { getPublicUrl } from "../../lib/projectorUtils";
 import { getActiveAccountId } from "../../lib/accountManager";
-import { isLocalOrUploadMedia } from "../../lib/cloudSync";
+import { CLOUD_SYNC_BROKER_COUNT, isLocalOrUploadMedia } from "../../lib/cloudSync";
 import {
   getSlideTransitionMotion,
   getTextLineMotionVariant,
@@ -1088,7 +1088,7 @@ export default function ProjectorDisplay() {
           <div className="w-full py-2 px-3 rounded-xl bg-[#000000] border border-[#27272a] text-[10px] font-mono text-slate-400 flex items-center justify-between mb-4">
             <span>Jalur Cloud:</span>
             <span className={cloudConnectedCount > 0 ? "text-emerald-400 font-bold" : "text-[#f5cc00]"}>
-              {cloudConnectedCount > 0 ? `${cloudConnectedCount}/4 Aktif` : "Mencari Rute..."}
+              {cloudConnectedCount > 0 ? `${cloudConnectedCount}/${CLOUD_SYNC_BROKER_COUNT} Aktif` : "Mencari Rute..."}
             </span>
           </div>
           <button
@@ -1123,7 +1123,7 @@ export default function ProjectorDisplay() {
             <div className="flex items-center justify-between">
               <span>Jalur Cloud:</span>
               <span className={cloudConnectedCount > 0 ? "text-emerald-400 font-bold" : "text-rose-400"}>
-                {cloudConnectedCount > 0 ? `${cloudConnectedCount}/4 Aktif` : "Terputus"}
+                {cloudConnectedCount > 0 ? `${cloudConnectedCount}/${CLOUD_SYNC_BROKER_COUNT} Aktif` : "Terputus"}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">

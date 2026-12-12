@@ -28,12 +28,12 @@ export interface SyncedSettings {
   _syncSession?: string;
 }
 
-const MQTT_BROKERS = [
+export const MQTT_BROKERS = [
   "wss://broker.emqx.io:8084/mqtt",
   "wss://broker.hivemq.com:8884/mqtt",
-  "wss://mqtt.eclipseprojects.io:443/mqtt",
-  "wss://test.mosquitto.org:8081",
-];
+] as const;
+
+export const CLOUD_SYNC_BROKER_COUNT = MQTT_BROKERS.length;
 
 function hashString(str: string): string {
   let h = 2166136261;
@@ -167,6 +167,8 @@ export class CloudSyncClient {
   >();
   private peerConnections = new Map<string, RTCPeerConnection>();
   private backupTimers: number[] = [];
+  private brokerRetryTimers = new Map<number, number>();
+  private brokerFailures = new Map<number, number>();
   private pendingOfflineTimer: number | null = null;
   private onlineListener: (() => void) | null = null;
   private pageHideListener: (() => void) | null = null;
@@ -191,6 +193,7 @@ export class CloudSyncClient {
     if (typeof window !== "undefined") {
       this.onlineListener = () => {
         if (!this.destroyed) {
+          this.brokerFailures.clear();
           this.ensureConnected();
         }
       };
@@ -289,55 +292,92 @@ export class CloudSyncClient {
       return;
     }
 
-    // Operator connects across EMQX (8084), HiveMQ (8884), and Eclipse (443)
-    // so even strict church/campus firewalls blocking non-443 ports stay reachable.
     this.connectBroker(0);
-    this.connectBroker(1);
     if (this.isOperatorMode) {
-      this.connectBroker(2);
+      this.connectBroker(1);
     }
 
     this.backupTimers.forEach((t) => window.clearTimeout(t));
     this.backupTimers = [];
 
     if (!this.isOperatorMode) {
-      // Staggered port-443 fallback if primary WSS ports are slow or blocked by router
-      const t443 = window.setTimeout(() => {
-        if (this.destroyed) return;
-        if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-        if (!this.lastActiveSenderId || !this.isAnyBrokerConnected()) {
-          this.connectBroker(2);
-        }
-      }, 1800);
       const tBackup = window.setTimeout(() => {
         if (this.destroyed) return;
         if (typeof navigator !== "undefined" && navigator.onLine === false) return;
         if (!this.lastActiveSenderId || !this.isAnyBrokerConnected()) {
-          this.connectBroker(3);
+          this.connectBroker(1);
         }
-      }, 4200);
-      this.backupTimers.push(t443, tBackup);
-    } else {
-      const tBackupOp = window.setTimeout(() => {
-        if (this.destroyed) return;
-        if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-        if (this.getConnectedBrokerCount() < 2) {
-          this.connectBroker(3);
-        }
-      }, 4000);
-      this.backupTimers.push(tBackupOp);
+      }, 1200);
+      this.backupTimers.push(tBackup);
     }
   }
 
   private ensureConnected() {
     if (this.destroyed || typeof window === "undefined") return;
     if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-    if (!this.clients.has(0)) this.connectBroker(0);
-    if (!this.clients.has(1)) this.connectBroker(1);
     if (!this.isAnyBrokerConnected()) {
-      if (!this.clients.has(2)) this.connectBroker(2);
-      if (!this.clients.has(3)) this.connectBroker(3);
+      this.brokerFailures.clear();
+      this.connectBroker(0);
+      this.connectBroker(1);
+    } else if (this.isOperatorMode) {
+      if (
+        !this.clients.has(0) &&
+        !this.brokerRetryTimers.has(0) &&
+        (this.brokerFailures.get(0) || 0) < 3
+      ) {
+        this.connectBroker(0);
+      }
+      if (
+        !this.clients.has(1) &&
+        !this.brokerRetryTimers.has(1) &&
+        (this.brokerFailures.get(1) || 0) < 3
+      ) {
+        this.connectBroker(1);
+      }
     }
+  }
+
+  private scheduleBrokerReconnect(brokerIndex: number) {
+    if (this.destroyed || typeof window === "undefined") return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+
+    const existingTimer = this.brokerRetryTimers.get(brokerIndex);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      this.brokerRetryTimers.delete(brokerIndex);
+    }
+
+    const failures = (this.brokerFailures.get(brokerIndex) || 0) + 1;
+    this.brokerFailures.set(brokerIndex, failures);
+
+    const altIndex = brokerIndex === 0 ? 1 : 0;
+    if (
+      !this.clients.has(altIndex) &&
+      !this.brokerRetryTimers.has(altIndex) &&
+      (this.brokerFailures.get(altIndex) || 0) < 3
+    ) {
+      this.connectBroker(altIndex);
+    }
+
+    // Circuit-breaker: stop retrying a blocked/unreachable broker once another healthy broker is active
+    if (this.isAnyBrokerConnected() && failures >= 3) {
+      return;
+    }
+
+    const delay =
+      failures === 1
+        ? 3000
+        : failures === 2
+        ? 8000
+        : Math.min(60000, 15000 * Math.pow(2, Math.min(failures - 3, 2)));
+
+    const timer = window.setTimeout(() => {
+      this.brokerRetryTimers.delete(brokerIndex);
+      if (this.destroyed) return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      this.connectBroker(brokerIndex);
+    }, delay);
+    this.brokerRetryTimers.set(brokerIndex, timer);
   }
 
   private connectBroker(brokerIndex: number) {
@@ -347,12 +387,18 @@ export class CloudSyncClient {
     if (!brokerUrl) return;
     if (this.clients.has(brokerIndex)) return;
 
+    const pendingTimer = this.brokerRetryTimers.get(brokerIndex);
+    if (pendingTimer !== undefined) {
+      window.clearTimeout(pendingTimer);
+      this.brokerRetryTimers.delete(brokerIndex);
+    }
+
     try {
       const client = mqtt.connect(brokerUrl, {
         clientId: `${this.clientId}_b${brokerIndex}_${Date.now().toString(36)}`,
         clean: true,
-        reconnectPeriod: 4500,
-        connectTimeout: 6500,
+        reconnectPeriod: 0,
+        connectTimeout: 10000,
         keepalive: 25,
         ...(this.isOperatorMode
           ? {
@@ -373,8 +419,22 @@ export class CloudSyncClient {
 
       this.clients.set(brokerIndex, client);
 
+      const handleDisconnect = () => {
+        if (this.clients.get(brokerIndex) !== client) return;
+        this.clients.delete(brokerIndex);
+        this.subscribedAtByBroker.delete(brokerIndex);
+        try {
+          client.end(true);
+        } catch {}
+        this.emitConnectionChange();
+        if (!this.destroyed) {
+          this.scheduleBrokerReconnect(brokerIndex);
+        }
+      };
+
       client.on("connect", () => {
-        if (this.destroyed) return;
+        if (this.destroyed || this.clients.get(brokerIndex) !== client) return;
+        this.brokerFailures.set(brokerIndex, 0);
         this.emitConnectionChange();
         const topics = [
           `${this.prefix}/slide`,
@@ -392,7 +452,7 @@ export class CloudSyncClient {
           topics.push(`${this.prefix}/pong/${this.clientId}`);
         }
         client.subscribe(topics, { qos: this.isOperatorMode ? 1 : 0 }, () => {
-          if (this.destroyed) return;
+          if (this.destroyed || this.clients.get(brokerIndex) !== client) return;
           this.subscribedAtByBroker.set(brokerIndex, Date.now());
           if (this.isOperatorMode && this.currentStatus) {
             this.publishOperatorStatusToClient(client, this.currentStatus, 1);
@@ -422,28 +482,14 @@ export class CloudSyncClient {
         } catch {}
       });
 
-      client.on("error", () => {
-        this.emitConnectionChange();
-        if (!this.destroyed) {
-          if (!this.clients.has(2)) this.connectBroker(2);
-          else if (!this.clients.has(3)) this.connectBroker(3);
-        }
-      });
-
-      client.on("close", () => {
-        this.emitConnectionChange();
-        if (!this.destroyed && !this.isAnyBrokerConnected()) {
-          if (!this.clients.has(2)) this.connectBroker(2);
-          else if (!this.clients.has(3)) this.connectBroker(3);
-        }
-      });
+      client.on("error", handleDisconnect);
+      client.on("close", handleDisconnect);
 
       client.on("offline", () => {
         this.emitConnectionChange();
       });
     } catch {
-      if (!this.clients.has(2)) this.connectBroker(2);
-      else if (!this.clients.has(3)) this.connectBroker(3);
+      this.scheduleBrokerReconnect(brokerIndex);
     }
   }
 
@@ -1292,6 +1338,7 @@ export class CloudSyncClient {
         this.viewerCountTimer = null;
       }
       this.backupTimers.forEach((t) => window.clearTimeout(t));
+      this.brokerRetryTimers.forEach((t) => window.clearTimeout(t));
       this.mediaJitterTimers.forEach((t) => window.clearTimeout(t));
       if (this.onlineListener) {
         window.removeEventListener("online", this.onlineListener);
@@ -1303,6 +1350,8 @@ export class CloudSyncClient {
       }
     }
     this.backupTimers = [];
+    this.brokerRetryTimers.clear();
+    this.brokerFailures.clear();
     this.mediaJitterTimers.clear();
     this.activeViewers.clear();
     for (const pc of this.peerConnections.values()) {

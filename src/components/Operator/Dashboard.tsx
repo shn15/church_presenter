@@ -128,6 +128,7 @@ import {
   getPersistentBackgrounds,
 } from "../../lib/appStorage";
 import { hasNodeBackend } from "../../lib/backendEnv";
+import { CLOUD_SYNC_BROKER_COUNT } from "../../lib/cloudSync";
 
 const isLightBg = (bg: string | undefined): boolean => {
   if (!bg) return false; // Default background is black (dark)
@@ -11627,7 +11628,7 @@ export default function OperatorDashboard() {
                       }`}
                     >
                       {cloudConnectedCount > 0
-                        ? `${cloudConnectedCount}/4 Server Aktif`
+                        ? `${cloudConnectedCount}/${CLOUD_SYNC_BROKER_COUNT} Server Aktif`
                         : "Menghubungkan..."}
                     </div>
                   </div>
