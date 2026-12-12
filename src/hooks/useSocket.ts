@@ -87,7 +87,10 @@ export const useSocket = (explicitAccountId?: string) => {
   }, []);
 
   const [socket, setSocket] = useState<Socket | null>(null);
-  const [clientCount, setClientCount] = useState(0);
+  const [socketClientCount, setSocketClientCount] = useState(0);
+  const [cloudViewerCount, setCloudViewerCount] = useState(0);
+  const [localBcViewerCount, setLocalBcViewerCount] = useState(0);
+  const clientCount = Math.max(socketClientCount, cloudViewerCount, localBcViewerCount);
   const [cloudConnectedCount, setCloudConnectedCount] = useState(0);
   const [mediaUpdateTick, setMediaUpdateTick] = useState(0);
   const cloudRef = useRef<CloudSyncClient | null>(null);
@@ -357,6 +360,10 @@ export const useSocket = (explicitAccountId?: string) => {
   }, [operatorStatus]);
 
   useEffect(() => {
+    setSocketClientCount(0);
+    setCloudViewerCount(0);
+    setLocalBcViewerCount(0);
+
     // 1. Serverless Cloud Sync (MQTT over WSS + WebRTC Media Transfer) — works everywhere including Vercel & Mobile Share
     const cloud = new CloudSyncClient(syncRoomId, isOperatorContext, {
       onSlide: (slide) => applyIncomingSlide(slide, { source: "cloud" }),
@@ -368,6 +375,9 @@ export const useSocket = (explicitAccountId?: string) => {
       },
       onConnectionChange: (count) => {
         setCloudConnectedCount(count);
+      },
+      onViewerCountChange: (count) => {
+        setCloudViewerCount(count);
       },
     });
     cloudRef.current = cloud;
@@ -443,7 +453,7 @@ export const useSocket = (explicitAccountId?: string) => {
       });
 
       newSocket.on("clients:count", (count: number) => {
-        setClientCount(count);
+        setSocketClientCount(typeof count === "number" ? Math.max(0, count) : 0);
       });
     } else {
       socketRef.current = null;
@@ -483,6 +493,12 @@ export const useSocket = (explicitAccountId?: string) => {
 
     // 4. BroadcastChannel same-origin cross-window sync (Extended Display / Projector tab)
     let channel: BroadcastChannel | null = null;
+    let bcPresenceInterval: number | undefined;
+    let bcPruneInterval: number | undefined;
+    let bcPageHideListener: (() => void) | null = null;
+    const bcTabId = `tab_${Math.random().toString(36).slice(2, 9)}`;
+    const localBcViewers = new Map<string, number>();
+
     if (typeof window !== "undefined" && typeof BroadcastChannel !== "undefined") {
       channel = new BroadcastChannel(`church_presenter_sync_${targetAccountId}`);
 
@@ -512,6 +528,16 @@ export const useSocket = (explicitAccountId?: string) => {
               slide: latestSlideRef.current,
             });
           }
+        } else if (event.data?.type === "viewer:probe" && !isOperatorContext) {
+          channel?.postMessage({ type: "viewer:presence", tabId: bcTabId, alive: true });
+        } else if (event.data?.type === "viewer:presence" && isOperatorContext && event.data?.tabId) {
+          const tabId = String(event.data.tabId);
+          if (event.data.alive === false) {
+            localBcViewers.delete(tabId);
+          } else {
+            localBcViewers.set(tabId, Date.now());
+          }
+          setLocalBcViewerCount(localBcViewers.size);
         } else if (event.data?.type === "media:updated") {
           setMediaUpdateTick((t) => t + 1);
         }
@@ -521,6 +547,29 @@ export const useSocket = (explicitAccountId?: string) => {
 
       if (!isOperatorContext) {
         channel.postMessage({ type: "operator:ping" });
+        channel.postMessage({ type: "viewer:presence", tabId: bcTabId, alive: true });
+        bcPresenceInterval = window.setInterval(() => {
+          channel?.postMessage({ type: "viewer:presence", tabId: bcTabId, alive: true });
+        }, 20000);
+        bcPageHideListener = () => {
+          channel?.postMessage({ type: "viewer:presence", tabId: bcTabId, alive: false });
+        };
+        window.addEventListener("pagehide", bcPageHideListener);
+      } else {
+        channel.postMessage({ type: "viewer:probe" });
+        bcPruneInterval = window.setInterval(() => {
+          const cutoff = Date.now() - 50000;
+          let changed = false;
+          for (const [id, lastSeen] of localBcViewers.entries()) {
+            if (lastSeen < cutoff) {
+              localBcViewers.delete(id);
+              changed = true;
+            }
+          }
+          if (changed) {
+            setLocalBcViewerCount(localBcViewers.size);
+          }
+        }, 10000);
       }
     }
 
@@ -731,7 +780,17 @@ export const useSocket = (explicitAccountId?: string) => {
       if (typeof window !== "undefined") {
         window.removeEventListener("storage", handleStorage);
       }
+      if (bcPresenceInterval) window.clearInterval(bcPresenceInterval);
+      if (bcPruneInterval) window.clearInterval(bcPruneInterval);
+      if (bcPageHideListener && typeof window !== "undefined") {
+        window.removeEventListener("pagehide", bcPageHideListener);
+      }
       if (channel) {
+        if (!isOperatorContext) {
+          try {
+            channel.postMessage({ type: "viewer:presence", tabId: bcTabId, alive: false });
+          } catch {}
+        }
         channel.close();
       }
     };
@@ -748,9 +807,6 @@ export const useSocket = (explicitAccountId?: string) => {
     lastAppliedSlideMetaRef.current = { ts: syncTs, session: operatorSessionId };
     latestSlideRef.current = cleaned;
     setCurrentSlide(cleaned);
-    try {
-      setItemAccount("cp_current_slide", JSON.stringify(cleaned), targetAccountId);
-    } catch {}
 
     if (typeof window !== "undefined" && typeof BroadcastChannel !== "undefined") {
       const channel = new BroadcastChannel(`church_presenter_sync_${targetAccountId}`);
@@ -764,6 +820,10 @@ export const useSocket = (explicitAccountId?: string) => {
     }
 
     cloudRef.current?.publishSlide(cleaned);
+
+    try {
+      setItemAccount("cp_current_slide", JSON.stringify(cleaned), targetAccountId);
+    } catch {}
 
     if (isOperatorContext && typeof window !== "undefined" && hasNodeBackend(targetServerUrl)) {
       const apiBase = targetServerUrl ? targetServerUrl.replace(/\/$/, "") : "";

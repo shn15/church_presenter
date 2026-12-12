@@ -12,11 +12,45 @@ export interface BackgroundFolderListing {
   videos: string[];
 }
 
-const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg"]);
-const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".ogg", ".mov", ".m4v"]);
+const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".avif", ".ico"]);
+const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".ogg", ".ogv", ".mov", ".m4v", ".mkv", ".avi", ".3gp", ".flv", ".ts", ".m3u8"]);
+
+export function inferMediaMime(nameOrUrl: string, fallbackKind: "image" | "video"): string {
+  const clean = (nameOrUrl || "").split(/[?#]/)[0].toLowerCase();
+  if (clean.endsWith(".mp4") || clean.endsWith(".m4v")) return "video/mp4";
+  if (clean.endsWith(".webm")) return "video/webm";
+  if (clean.endsWith(".ogg") || clean.endsWith(".ogv")) return "video/ogg";
+  if (clean.endsWith(".mov")) return "video/quicktime";
+  if (clean.endsWith(".mkv")) return "video/x-matroska";
+  if (clean.endsWith(".avi")) return "video/x-msvideo";
+  if (clean.endsWith(".3gp")) return "video/3gpp";
+  if (clean.endsWith(".png")) return "image/png";
+  if (clean.endsWith(".webp")) return "image/webp";
+  if (clean.endsWith(".gif")) return "image/gif";
+  if (clean.endsWith(".svg")) return "image/svg+xml";
+  if (clean.endsWith(".avif")) return "image/avif";
+  return fallbackKind === "video" ? "video/mp4" : "image/jpeg";
+}
+
+export function isColorBackground(bg?: string): boolean {
+  if (!bg) return false;
+  const clean = bg.trim().toLowerCase();
+  if (!clean) return false;
+  return (
+    clean.startsWith("#") ||
+    clean.startsWith("rgb(") ||
+    clean.startsWith("rgba(") ||
+    clean.startsWith("hsl(") ||
+    clean.startsWith("hsla(") ||
+    clean.startsWith("linear-gradient(") ||
+    clean.startsWith("radial-gradient(") ||
+    clean.startsWith("conic-gradient(") ||
+    clean === "transparent"
+  );
+}
 
 export function isVideoExtension(nameOrUrl: string): boolean {
-  const clean = (nameOrUrl || "").split("?")[0].toLowerCase();
+  const clean = (nameOrUrl || "").split(/[?#]/)[0].toLowerCase();
   for (const ext of VIDEO_EXTENSIONS) {
     if (clean.endsWith(ext)) return true;
   }
@@ -24,11 +58,44 @@ export function isVideoExtension(nameOrUrl: string): boolean {
 }
 
 export function isImageExtension(nameOrUrl: string): boolean {
-  const clean = (nameOrUrl || "").split("?")[0].toLowerCase();
+  const clean = (nameOrUrl || "").split(/[?#]/)[0].toLowerCase();
   for (const ext of IMAGE_EXTENSIONS) {
     if (clean.endsWith(ext)) return true;
   }
   return false;
+}
+
+export function isVideoUrl(url?: string, knownVideoKeys?: ReadonlySet<string>): boolean {
+  if (!url || isColorBackground(url)) return false;
+  const trimmed = url.trim();
+  const clean = trimmed.toLowerCase();
+
+  if (knownVideoKeys && knownVideoKeys.size > 0) {
+    if (knownVideoKeys.has(trimmed)) return true;
+    const withoutQuery = trimmed.split(/[?#]/)[0];
+    if (knownVideoKeys.has(withoutQuery)) return true;
+    const filename = withoutQuery.split("/").pop() || "";
+    if (filename && knownVideoKeys.has(filename)) return true;
+  }
+
+  if (clean.startsWith("data:video") || clean.startsWith("blob:video")) {
+    return true;
+  }
+
+  if (isImageExtension(clean)) {
+    return false;
+  }
+
+  if (isVideoExtension(clean)) {
+    return true;
+  }
+
+  return (
+    clean.includes("mixkit.co/videos") ||
+    clean.includes("mime=video") ||
+    clean.includes("format=mp4") ||
+    /\.(mp4|webm|ogg|ogv|mov|m4v|mkv|avi)(?:[?#&/]|$)/i.test(clean)
+  );
 }
 
 /**

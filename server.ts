@@ -541,8 +541,8 @@ const upload = multer({
 });
 
 // Dedicated folder storage for background images & videos (public/backgrounds)
-const BG_IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg"]);
-const BG_VIDEO_EXTS = new Set([".mp4", ".webm", ".ogg", ".mov", ".m4v"]);
+const BG_IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".avif"]);
+const BG_VIDEO_EXTS = new Set([".mp4", ".webm", ".ogg", ".ogv", ".mov", ".m4v", ".mkv", ".avi", ".3gp", ".flv", ".ts"]);
 
 function getBackgroundsFolderDir(): string {
   const bgsDir = path.join(process.cwd(), "public", "backgrounds");
@@ -668,10 +668,18 @@ async function startServer() {
     if (countBroadcastTimers.has(accountId)) return;
     const timer = setTimeout(() => {
       countBroadcastTimers.delete(accountId);
-      const roomSize = io.sockets.adapter.rooms.get("room_" + accountId)?.size || 0;
+      const roomSockets = io.sockets.adapter.rooms.get("room_" + accountId);
+      let viewerCount = 0;
+      if (roomSockets) {
+        for (const sockId of roomSockets) {
+          if (operatorAccountMap.get(sockId) !== accountId && !activeOperators.has(sockId)) {
+            viewerCount += 1;
+          }
+        }
+      }
       for (const [sockId, opAcc] of operatorAccountMap.entries()) {
         if (opAcc === accountId) {
-          io.to(sockId).emit("clients:count", roomSize);
+          io.to(sockId).emit("clients:count", viewerCount);
         }
       }
     }, 1500);

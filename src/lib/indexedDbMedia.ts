@@ -1,5 +1,7 @@
 import {
   deleteFromOpfsFolder,
+  inferMediaMime,
+  isVideoExtension,
   readAllFromOpfsFolder,
   saveFileToOpfsFolder,
 } from "./backgroundFolder";
@@ -73,12 +75,19 @@ export const saveMedia = async (
   options?: { mediaKind?: "image" | "video" }
 ): Promise<void> => {
   try {
-    const persistentBlob = await toPersistentBlob(file, type);
     const mediaKind =
       options?.mediaKind ||
-      (type.startsWith("video/") || /\.(mp4|webm|ogg|mov|m4v)$/i.test(name)
+      (type.startsWith("video/") || isVideoExtension(name) || isVideoExtension(id)
         ? "video"
         : "image");
+    const resolvedMime =
+      type && type !== "application/octet-stream"
+        ? type
+        : inferMediaMime(name || id, mediaKind);
+    const persistentBlob =
+      file.type === resolvedMime && !(file instanceof File)
+        ? file
+        : await toPersistentBlob(file, resolvedMime);
 
     // 1. Save raw binary file into the dedicated browser OPFS "backgrounds" folder
     await saveFileToOpfsFolder(id, persistentBlob);
@@ -92,7 +101,7 @@ export const saveMedia = async (
         id,
         file: persistentBlob,
         name,
-        type: type || persistentBlob.type,
+        type: resolvedMime,
         mediaKind,
         timestamp: Date.now(),
       });

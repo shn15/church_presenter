@@ -15,31 +15,12 @@ import {
 } from "../../lib/slideAnimations";
 import { CameraFeed } from "../CameraFeed";
 import { hasNodeBackend } from "../../lib/backendEnv";
-
-const isVideo = (url?: string) => {
-  if (!url) return false;
-  const cleanUrl = url.toLowerCase();
-  
-  // Exclude common image formats to prevent false positives
-  if (cleanUrl.endsWith('.png') || cleanUrl.endsWith('.jpg') || cleanUrl.endsWith('.jpeg') || cleanUrl.endsWith('.gif') || cleanUrl.endsWith('.webp') || cleanUrl.endsWith('.bmp') || cleanUrl.endsWith('.svg')) {
-    return false;
-  }
-
-  return cleanUrl.endsWith('.mp4') || 
-         cleanUrl.endsWith('.webm') || 
-         cleanUrl.endsWith('.ogg') ||
-         cleanUrl.endsWith('.mov') ||
-         cleanUrl.endsWith('.m4v') ||
-         cleanUrl.includes('.mp4?') ||
-         cleanUrl.includes('.webm?') ||
-         cleanUrl.includes('.ogg?') ||
-         cleanUrl.includes('mixkit.co/videos') ||
-         cleanUrl.startsWith('data:video') ||
-         cleanUrl.startsWith('blob:video') ||
-         cleanUrl.includes('.mp4') || 
-         cleanUrl.includes('.webm') || 
-         cleanUrl.includes('.ogg');
-};
+import {
+  inferMediaMime,
+  isColorBackground,
+  isVideoExtension,
+  isVideoUrl,
+} from "../../lib/backgroundFolder";
 
 function AutoPlayingVideo({
   src,
@@ -93,6 +74,7 @@ function AutoPlayingVideo({
       key={src}
       ref={videoRef}
       src={src}
+      preload="auto"
       muted
       autoPlay
       loop
@@ -233,10 +215,11 @@ export default function ProjectorDisplay() {
     syncRoomId,
   } = useSocket();
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
+  const [videoMediaKeys, setVideoMediaKeys] = useState<Set<string>>(() => new Set());
   const [showManualRoomInput, setShowManualRoomInput] = useState(false);
   const [manualRoomCode, setManualRoomCode] = useState("");
 
-  const prevBlobUrlsRef = useRef<string[]>([]);
+  const blobCacheRef = useRef<Map<string, { url: string; sig: string }>>(new Map());
 
   useEffect(() => {
     let active = true;
@@ -245,35 +228,82 @@ export default function ProjectorDisplay() {
         const list = await getAllMedia();
         if (!active) return;
         const mapping: Record<string, string> = {};
-        const createdUrls: string[] = [];
+        const nextVideoKeys = new Set<string>();
+        const activeSignatures = new Set<string>();
+
         list.forEach((item) => {
           try {
+            if (!(item.file instanceof Blob) || item.file.size <= 0) return;
+
+            const cleanPath = extractMediaPath(item.id);
+            const filename = cleanPath
+              ? cleanPath.substring(cleanPath.lastIndexOf("/") + 1)
+              : "";
+            const isVid =
+              item.mediaKind === "video" ||
+              item.type?.startsWith("video/") ||
+              isVideoExtension(item.name || cleanPath || item.id);
+
+            const sig = `${item.id}|${item.file.size}|${item.timestamp || 0}|${isVid ? "v" : "i"}`;
+            activeSignatures.add(item.id);
+
+            let cached = blobCacheRef.current.get(item.id);
             let localUrl = "";
-            if (item.file instanceof Blob && item.file.size > 0) {
-              localUrl = URL.createObjectURL(item.file);
-              createdUrls.push(localUrl);
+            if (cached && cached.sig === sig) {
+              localUrl = cached.url;
+            } else {
+              if (cached) {
+                const staleUrl = cached.url;
+                window.setTimeout(() => URL.revokeObjectURL(staleUrl), 500);
+              }
+              const targetMime =
+                item.file.type && item.file.type !== "application/octet-stream"
+                  ? item.file.type
+                  : item.type && item.type !== "application/octet-stream"
+                    ? item.type
+                    : inferMediaMime(item.name || cleanPath || item.id, isVid ? "video" : "image");
+              const typedBlob =
+                item.file.type === targetMime
+                  ? item.file
+                  : new Blob([item.file], { type: targetMime });
+              localUrl = URL.createObjectURL(typedBlob);
+              blobCacheRef.current.set(item.id, { url: localUrl, sig });
             }
+
             if (!localUrl) return;
 
+            if (isVid) {
+              nextVideoKeys.add(item.id);
+              nextVideoKeys.add(localUrl);
+              if (cleanPath) nextVideoKeys.add(cleanPath);
+              if (filename) nextVideoKeys.add(filename);
+            }
+
             mapping[item.id] = localUrl;
-            const cleanPath = extractMediaPath(item.id);
             if (cleanPath) {
               mapping[cleanPath] = localUrl;
-              const filename = cleanPath.substring(cleanPath.lastIndexOf("/") + 1);
-              if (filename) mapping[filename] = localUrl;
+              if (filename) {
+                mapping[filename] = localUrl;
+                mapping[`/backgrounds/${filename}`] = localUrl;
+                mapping[`/local-media/${filename}`] = localUrl;
+              }
             }
           } catch (itemErr) {
             console.warn("Skipped malformed IndexedDB media item:", item?.id, itemErr);
           }
         });
-        const oldUrls = prevBlobUrlsRef.current;
-        prevBlobUrlsRef.current = createdUrls;
-        setMediaUrls(mapping);
-        if (oldUrls.length > 0) {
-          window.setTimeout(() => {
-            oldUrls.forEach((u) => URL.revokeObjectURL(u));
-          }, 500);
+
+        // Clean up removed entries
+        for (const [key, entry] of blobCacheRef.current.entries()) {
+          if (!activeSignatures.has(key)) {
+            blobCacheRef.current.delete(key);
+            const staleUrl = entry.url;
+            window.setTimeout(() => URL.revokeObjectURL(staleUrl), 500);
+          }
         }
+
+        setVideoMediaKeys(nextVideoKeys);
+        setMediaUrls(mapping);
       } catch (err) {
         console.error("Failed to load IndexedDB media in ProjectorDisplay:", err);
       }
@@ -286,8 +316,10 @@ export default function ProjectorDisplay() {
 
   useEffect(() => {
     return () => {
-      prevBlobUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
-      prevBlobUrlsRef.current = [];
+      for (const entry of blobCacheRef.current.values()) {
+        URL.revokeObjectURL(entry.url);
+      }
+      blobCacheRef.current.clear();
     };
   }, []);
 
@@ -322,20 +354,25 @@ export default function ProjectorDisplay() {
     const filename = cleanPath.split("/").pop();
     if (filename && mediaUrls[filename]) return mediaUrls[filename];
 
+    // /local-media/* lives solely in browser OPFS/IndexedDB + CloudSync; never issue broken HTTP 404 requests before it arrives
+    if (url.includes("/local-media/")) {
+      return "";
+    }
+
     // Handle blob: URLs that weren't in mediaUrls
     if (url.startsWith("blob:")) {
       const stripped = url.replace(/^blob:/, "");
       if (stripped.startsWith("http://") || stripped.startsWith("https://")) {
         url = stripped;
+      } else {
+        return "";
       }
     }
 
     let processedUrl = url;
 
     // Dynamic origin resolution for uploaded backgrounds and assets
-    if (url.includes("/local-media/")) {
-      return cleanPath;
-    } else if (url.includes("/uploads/") || url.includes("/backgrounds/")) {
+    if (url.includes("/uploads/") || url.includes("/backgrounds/")) {
       if (cleanPath.startsWith("/")) {
         processedUrl = window.location.origin + cleanPath;
       } else {
@@ -1465,7 +1502,7 @@ export default function ProjectorDisplay() {
               const bg = rawBg;
               if (!bg) return null;
 
-              const isColor = bg.startsWith("#") || bg.startsWith("rgb") || bg.startsWith("linear-gradient") || bg === "transparent";
+              const isColor = isColorBackground(bg);
               if (isColor) {
                 return <div style={{ background: bg }} className="absolute inset-0 w-full h-full" />;
               }
@@ -1477,8 +1514,13 @@ export default function ProjectorDisplay() {
               const bgScaleVal = currentSlide.bgScale !== undefined ? currentSlide.bgScale / 100 : 1;
               const bgPositionXVal = currentSlide.bgPositionX !== undefined ? currentSlide.bgPositionX : 0;
               const bgPositionYVal = currentSlide.bgPositionY !== undefined ? currentSlide.bgPositionY : 0;
+              const bgIsVideo = isVideoUrl(bg, videoMediaKeys) || isVideoUrl(resolvedBgSrc, videoMediaKeys);
 
-              return isVideo(bg) ? (
+              if (!resolvedBgSrc) {
+                return <div className="absolute inset-0 w-full h-full bg-black" />;
+              }
+
+              return bgIsVideo ? (
                 <AutoPlayingVideo
                   src={resolvedBgSrc}
                   onMediaError={() => {
@@ -1524,7 +1566,7 @@ export default function ProjectorDisplay() {
               key={bgKey}
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
-              transition={{ duration: 0.45 }}
+              transition={{ duration: 0.25 }}
               className="absolute inset-0 z-0"
             >
               {bgContent}
@@ -1538,8 +1580,8 @@ export default function ProjectorDisplay() {
               key={bgKey}
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
-              exit={{ opacity: 0, transition: { duration: 0.25 } }}
-              transition={{ duration: 0.5 }}
+              exit={{ opacity: 0, transition: { duration: 0.16 } }}
+              transition={{ duration: 0.28 }}
               className="absolute inset-0 z-0"
             >
               {bgContent}
@@ -1569,35 +1611,29 @@ export default function ProjectorDisplay() {
       )}
 
       {/* Custom Left & Right Logo overlay */}
-      {currentSlide.logoLeftUrl && (
+      {currentSlide.logoLeftUrl && resolveMedia(currentSlide.logoLeftUrl) && (
         <div className="absolute top-6 md:top-10 left-6 md:left-10 z-[15] pointer-events-none">
-          <img 
-            src={resolveMedia(currentSlide.logoLeftUrl)} 
-            alt="Left Logo" 
-            className="w-22 h-22 md:w-32 md:h-32 object-contain rounded-xl drop-shadow-md" 
-            referrerPolicy="no-referrer"
+          <SafeBackgroundImage
+            src={resolveMedia(currentSlide.logoLeftUrl)}
+            className="w-22 h-22 md:w-32 md:h-32 object-contain rounded-xl drop-shadow-md"
           />
         </div>
       )}
-      {currentSlide.logoRightUrl && (
+      {currentSlide.logoRightUrl && resolveMedia(currentSlide.logoRightUrl) && (
         <div className="absolute top-6 md:top-10 right-6 md:right-10 z-[15] pointer-events-none">
-          <img 
-            src={resolveMedia(currentSlide.logoRightUrl)} 
-            alt="Right Logo" 
-            className="w-22 h-22 md:w-32 md:h-32 object-contain rounded-xl drop-shadow-md" 
-            referrerPolicy="no-referrer"
+          <SafeBackgroundImage
+            src={resolveMedia(currentSlide.logoRightUrl)}
+            className="w-22 h-22 md:w-32 md:h-32 object-contain rounded-xl drop-shadow-md"
           />
         </div>
       )}
-      {!currentSlide.logoLeftUrl && !currentSlide.logoRightUrl && currentSlide.logoUrl && (
+      {!currentSlide.logoLeftUrl && !currentSlide.logoRightUrl && currentSlide.logoUrl && resolveMedia(currentSlide.logoUrl) && (
         <div 
           className={`absolute top-6 md:top-10 z-[15] pointer-events-none ${currentSlide.logoPosition === 'left' ? 'left-6 md:left-10' : 'right-6 md:right-10'}`}
         >
-          <img 
-            src={resolveMedia(currentSlide.logoUrl)} 
-            alt="Slide Logo" 
-            className="w-22 h-22 md:w-32 md:h-32 object-contain rounded-xl drop-shadow-md" 
-            referrerPolicy="no-referrer"
+          <SafeBackgroundImage
+            src={resolveMedia(currentSlide.logoUrl)}
+            className="w-22 h-22 md:w-32 md:h-32 object-contain rounded-xl drop-shadow-md"
           />
         </div>
       )}

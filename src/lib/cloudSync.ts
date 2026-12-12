@@ -5,6 +5,7 @@ import {
   findMediaByUrl,
   saveMedia,
 } from "./indexedDbMedia";
+import { inferMediaMime, isVideoExtension } from "./backgroundFolder";
 
 export interface SyncedSettings {
   outputResolution?: string;
@@ -117,6 +118,7 @@ interface CloudSyncCallbacks {
   onOperatorStatus?: (status: OperatorStatus) => void;
   onMediaReceived?: (mediaPath: string) => void;
   onConnectionChange?: (connectedBrokerCount: number) => void;
+  onViewerCountChange?: (count: number) => void;
 }
 
 const MAX_CONCURRENT_WEBRTC = 4;
@@ -160,12 +162,22 @@ export class CloudSyncClient {
       mediaKind: "image" | "video";
       total: number;
       chunks: Map<number, string>;
+      updatedAt: number;
     }
   >();
   private peerConnections = new Map<string, RTCPeerConnection>();
   private backupTimers: number[] = [];
   private pendingOfflineTimer: number | null = null;
   private onlineListener: (() => void) | null = null;
+  private pageHideListener: (() => void) | null = null;
+  private activeViewers = new Map<string, number>();
+  private lastReportedViewerCount = -1;
+  private viewerPruneInterval: number | null = null;
+  private presenceInterval: number | null = null;
+  private presenceJitterTimer: number | null = null;
+  private viewerCountTimer: number | null = null;
+  private lastPresenceSentAt = 0;
+  private hasSentPresenceOnce = false;
 
   constructor(
     roomId: string,
@@ -183,6 +195,25 @@ export class CloudSyncClient {
         }
       };
       window.addEventListener("online", this.onlineListener);
+
+      if (this.isOperatorMode) {
+        this.viewerPruneInterval = window.setInterval(() => {
+          this.pruneStaleViewers();
+        }, 5000);
+      } else {
+        const presenceTickMs = 25000 + Math.floor(Math.random() * 4000);
+        this.presenceInterval = window.setInterval(() => {
+          if (!this.destroyed && this.isAnyBrokerConnected()) {
+            this.publishViewerPresence(true);
+          }
+        }, presenceTickMs);
+        this.pageHideListener = () => {
+          if (!this.destroyed && this.isAnyBrokerConnected()) {
+            this.publishViewerPresence(false, true);
+          }
+        };
+        window.addEventListener("pagehide", this.pageHideListener);
+      }
     }
     this.connectPrimaryBrokers();
   }
@@ -226,6 +257,30 @@ export class CloudSyncClient {
         } catch {}
       }
     }
+  }
+
+  private publishSingleBroker(
+    preferredBrokerIndex: number,
+    topic: string,
+    payload: string,
+    options?: { qos?: 0 | 1 | 2; retain?: boolean }
+  ): boolean {
+    const preferred = this.clients.get(preferredBrokerIndex);
+    if (preferred?.connected) {
+      try {
+        preferred.publish(topic, payload, options);
+        return true;
+      } catch {}
+    }
+    for (const c of this.clients.values()) {
+      if (c.connected) {
+        try {
+          c.publish(topic, payload, options);
+          return true;
+        } catch {}
+      }
+    }
+    return false;
   }
 
   private connectPrimaryBrokers() {
@@ -332,6 +387,7 @@ export class CloudSyncClient {
         if (this.isOperatorMode) {
           topics.push(`${this.prefix}/media-req`);
           topics.push(`${this.prefix}/ping`);
+          topics.push(`${this.prefix}/presence`);
         } else {
           topics.push(`${this.prefix}/pong/${this.clientId}`);
         }
@@ -342,6 +398,7 @@ export class CloudSyncClient {
             this.publishOperatorStatusToClient(client, this.currentStatus, 1);
           } else if (!this.isOperatorMode) {
             this.pingOperator();
+            this.publishViewerPresence(true);
           }
           if (this.queuedMediaRequests.size > 0) {
             const pending = Array.from(this.queuedMediaRequests);
@@ -434,6 +491,21 @@ export class CloudSyncClient {
       if (data.senderId) {
         this.lastActiveSenderId = data.senderId;
       }
+      if (
+        !this.isOperatorMode &&
+        senderChanged &&
+        this.hasSentPresenceOnce &&
+        typeof window !== "undefined" &&
+        this.presenceJitterTimer === null
+      ) {
+        const delay = 150 + Math.floor(Math.random() * 1000);
+        this.presenceJitterTimer = window.setTimeout(() => {
+          this.presenceJitterTimer = null;
+          if (!this.destroyed && this.isAnyBrokerConnected()) {
+            this.publishViewerPresence(true, true);
+          }
+        }, delay);
+      }
       if (ts >= this.lastStatusTs || isDirectReply || senderChanged) {
         this.lastStatusTs = ts;
         this.callbacks.onOperatorStatus?.({
@@ -504,6 +576,62 @@ export class CloudSyncClient {
       qos: 0,
       retain: true,
     });
+  }
+
+  private scheduleViewerCountEmit() {
+    if (!this.isOperatorMode || this.destroyed) return;
+    if (typeof window === "undefined") {
+      const nextCount = this.activeViewers.size;
+      if (nextCount !== this.lastReportedViewerCount) {
+        this.lastReportedViewerCount = nextCount;
+        this.callbacks.onViewerCountChange?.(nextCount);
+      }
+      return;
+    }
+    if (this.viewerCountTimer !== null) return;
+    this.viewerCountTimer = window.setTimeout(() => {
+      this.viewerCountTimer = null;
+      if (this.destroyed) return;
+      const nextCount = this.activeViewers.size;
+      if (nextCount !== this.lastReportedViewerCount) {
+        this.lastReportedViewerCount = nextCount;
+        this.callbacks.onViewerCountChange?.(nextCount);
+      }
+    }, 350);
+  }
+
+  private pruneStaleViewers() {
+    if (!this.isOperatorMode || this.destroyed) return;
+    const cutoff = Date.now() - 65000;
+    let changed = false;
+    for (const [viewerId, lastSeen] of this.activeViewers.entries()) {
+      if (lastSeen < cutoff) {
+        this.activeViewers.delete(viewerId);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.scheduleViewerCountEmit();
+    }
+  }
+
+  public publishViewerPresence(alive: boolean, force = false) {
+    if (this.destroyed || this.isOperatorMode || !this.isAnyBrokerConnected()) return;
+    const now = Date.now();
+    if (alive && !force && now - this.lastPresenceSentAt < 2500) {
+      return;
+    }
+    this.lastPresenceSentAt = now;
+    this.hasSentPresenceOnce = true;
+    this.publishAll(
+      `${this.prefix}/presence`,
+      JSON.stringify({
+        clientId: this.clientId,
+        alive,
+        ts: now,
+      }),
+      { qos: 0, retain: false }
+    );
   }
 
   private async handleMessage(
@@ -587,7 +715,31 @@ export class CloudSyncClient {
       return;
     }
 
+    if (topic === `${p}/presence` && this.isOperatorMode && data?.clientId) {
+      const viewerId = typeof data.clientId === "string" ? data.clientId : "";
+      if (!viewerId || viewerId === this.clientId) return;
+      if (data.alive === false) {
+        if (this.activeViewers.delete(viewerId)) {
+          this.scheduleViewerCountEmit();
+        }
+      } else {
+        const prev = this.activeViewers.has(viewerId);
+        this.activeViewers.set(viewerId, Date.now());
+        if (!prev) {
+          this.scheduleViewerCountEmit();
+        }
+      }
+      return;
+    }
+
     if (topic === `${p}/ping` && this.isOperatorMode) {
+      if (typeof data?.requesterId === "string" && data.requesterId && data.requesterId !== this.clientId) {
+        const hadViewer = this.activeViewers.has(data.requesterId);
+        this.activeViewers.set(data.requesterId, Date.now());
+        if (!hadViewer) {
+          this.scheduleViewerCountEmit();
+        }
+      }
       const pingId = typeof data?.pingId === "string" ? data.pingId : "";
       if (pingId) {
         if (this.seenIncomingPingIds.has(pingId)) return;
@@ -654,10 +806,10 @@ export class CloudSyncClient {
       const cleanPath = extractMediaPath(data.path || data.url);
       const pathHash = hashString(cleanPath);
       const lastServed = this.seenMediaReqKeys.get(pathHash) || 0;
-      // Deduplicate identical media requests across hundreds of concurrent users (10s window)
-      if (Date.now() - lastServed < 10000) return;
+      // Deduplicate identical media requests across hundreds of concurrent users (8s window)
+      if (Date.now() - lastServed < 8000) return;
       this.seenMediaReqKeys.set(pathHash, Date.now());
-      await this.serveMediaRequest(data, pathHash);
+      await this.serveMediaRequest(data, pathHash, brokerIndex);
       return;
     }
 
@@ -800,7 +952,8 @@ export class CloudSyncClient {
       path: string;
       requesterId: string;
     },
-    sharedTopicKey: string
+    sharedTopicKey: string,
+    preferredBrokerIndex = 0
   ) {
     if (!this.isAnyBrokerConnected()) return;
     const cleanPath = extractMediaPath(req.path || req.url);
@@ -812,12 +965,12 @@ export class CloudSyncClient {
           const blob = await res.blob();
           if (blob.size > 0) {
             const filename = cleanPath.split("/").pop() || "media";
-            const isVidFallback = blob.type.startsWith("video/") || /\.(mp4|webm|ogg|mov|m4v)$/i.test(filename);
+            const isVidFallback = blob.type.startsWith("video/") || isVideoExtension(filename);
             item = {
               id: cleanPath,
               file: blob,
               name: filename,
-              type: blob.type || (isVidFallback ? "video/mp4" : "image/jpeg"),
+              type: blob.type || inferMediaMime(filename, isVidFallback ? "video" : "image"),
               mediaKind: isVidFallback ? "video" : "image",
               timestamp: Date.now(),
             };
@@ -830,27 +983,32 @@ export class CloudSyncClient {
     const isVid =
       item.mediaKind === "video" ||
       item.type?.startsWith("video/") ||
-      /\.(mp4|webm|ogg|mov|m4v)$/i.test(item.name || cleanPath);
+      isVideoExtension(item.name || cleanPath);
     const mediaKind: "image" | "video" = isVid ? "video" : "image";
+    const resolvedMime =
+      item.type && item.type !== "application/octet-stream"
+        ? item.type
+        : inferMediaMime(item.name || cleanPath, mediaKind);
 
     const fileSize = item.file.size || 0;
-    if (fileSize <= 6 * 1024 * 1024) {
+    if (fileSize <= 12 * 1024 * 1024) {
       try {
         const buffer = await item.file.arrayBuffer();
         const b64 = arrayBufferToBase64(buffer);
-        const chunkLen = 48000;
+        const chunkLen = 24000;
         const total = Math.ceil(b64.length / chunkLen);
-        // Broadcast ONCE to a shared topic so all waiting phones receive it together
+        // Broadcast ONCE to a shared topic on the active broker so all waiting phones receive it together without 4x socket saturation
         const broadcastId = `shared_${sharedTopicKey}`;
         for (let i = 0; i < total; i++) {
           if (this.destroyed || !this.isAnyBrokerConnected()) break;
-          this.publishAll(
+          this.publishSingleBroker(
+            preferredBrokerIndex,
             `${this.prefix}/media-chunk/${broadcastId}`,
             JSON.stringify({
               requestId: broadcastId,
               path: cleanPath,
               name: item.name,
-              mime: item.type || (isVid ? "video/mp4" : "image/jpeg"),
+              mime: resolvedMime,
               mediaKind,
               index: i,
               total,
@@ -859,8 +1017,8 @@ export class CloudSyncClient {
             }),
             { qos: 0 }
           );
-          if (i % 5 === 4) {
-            await new Promise((r) => setTimeout(r, 35));
+          if (i % 6 === 5) {
+            await new Promise((r) => setTimeout(r, 25));
           }
         }
         return;
@@ -882,19 +1040,28 @@ export class CloudSyncClient {
       return;
     }
 
+    const now = Date.now();
+    for (const [k, v] of this.incomingChunks.entries()) {
+      if (now - v.updatedAt > 45000) {
+        this.incomingChunks.delete(k);
+      }
+    }
+
     let entry = this.incomingChunks.get(requestId);
-    if (!entry) {
+    if (!entry || entry.total !== total || now - entry.updatedAt > 30000) {
       entry = {
         path,
         name: name || path.split("/").pop() || "media",
-        mime: mime || "application/octet-stream",
-        mediaKind: mediaKind || "video",
+        mime: mime || inferMediaMime(path || name || "", mediaKind === "video" ? "video" : "image"),
+        mediaKind: mediaKind || (isVideoExtension(path || name || "") ? "video" : "image"),
         total,
         chunks: new Map(),
+        updatedAt: now,
       };
       this.incomingChunks.set(requestId, entry);
     }
 
+    entry.updatedAt = now;
     entry.chunks.set(index, chunk);
     if (entry.chunks.size === entry.total) {
       this.incomingChunks.delete(requestId);
@@ -1098,23 +1265,46 @@ export class CloudSyncClient {
         }),
         { qos: 0, retain: true }
       );
+    } else if (!this.isOperatorMode && this.isAnyBrokerConnected()) {
+      this.publishViewerPresence(false, true);
     }
     this.destroyed = true;
     this.clearPendingOffline();
-    if (this.pingBatchTimer !== null && typeof window !== "undefined") {
-      window.clearTimeout(this.pingBatchTimer);
-      this.pingBatchTimer = null;
-    }
     if (typeof window !== "undefined") {
+      if (this.pingBatchTimer !== null) {
+        window.clearTimeout(this.pingBatchTimer);
+        this.pingBatchTimer = null;
+      }
+      if (this.viewerPruneInterval !== null) {
+        window.clearInterval(this.viewerPruneInterval);
+        this.viewerPruneInterval = null;
+      }
+      if (this.presenceInterval !== null) {
+        window.clearInterval(this.presenceInterval);
+        this.presenceInterval = null;
+      }
+      if (this.presenceJitterTimer !== null) {
+        window.clearTimeout(this.presenceJitterTimer);
+        this.presenceJitterTimer = null;
+      }
+      if (this.viewerCountTimer !== null) {
+        window.clearTimeout(this.viewerCountTimer);
+        this.viewerCountTimer = null;
+      }
       this.backupTimers.forEach((t) => window.clearTimeout(t));
       this.mediaJitterTimers.forEach((t) => window.clearTimeout(t));
+      if (this.onlineListener) {
+        window.removeEventListener("online", this.onlineListener);
+        this.onlineListener = null;
+      }
+      if (this.pageHideListener) {
+        window.removeEventListener("pagehide", this.pageHideListener);
+        this.pageHideListener = null;
+      }
     }
     this.backupTimers = [];
     this.mediaJitterTimers.clear();
-    if (this.onlineListener && typeof window !== "undefined") {
-      window.removeEventListener("online", this.onlineListener);
-      this.onlineListener = null;
-    }
+    this.activeViewers.clear();
     for (const pc of this.peerConnections.values()) {
       try {
         pc.close();

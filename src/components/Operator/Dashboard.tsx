@@ -108,7 +108,13 @@ import {
   extractMediaPath,
   toPersistentBlob,
 } from "../../lib/indexedDbMedia";
-import { fetchFolderBackgrounds } from "../../lib/backgroundFolder";
+import {
+  fetchFolderBackgrounds,
+  inferMediaMime,
+  isColorBackground,
+  isVideoExtension,
+  isVideoUrl,
+} from "../../lib/backgroundFolder";
 import {
   savePersistentBibles,
   getPersistentBibles,
@@ -373,6 +379,171 @@ const MASTER_THEMES = [
   },
 ];
 
+function SafeImg({
+  src,
+  alt = "",
+  className,
+  style,
+}: {
+  src: string;
+  alt?: string;
+  className?: string;
+  style?: React.CSSProperties;
+}) {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  if (!src || failed) return null;
+
+  return (
+    <img
+      src={src}
+      alt={alt}
+      className={className}
+      style={style}
+      onError={() => setFailed(true)}
+      referrerPolicy="no-referrer"
+    />
+  );
+}
+
+function SafeBackgroundMedia({
+  url,
+  resolvedSrc,
+  isVideo,
+  className,
+  style,
+  autoPlayVideo = true,
+  fallbackOnError = false,
+}: {
+  url?: string;
+  resolvedSrc: string;
+  isVideo: boolean;
+  className?: string;
+  style?: React.CSSProperties;
+  autoPlayVideo?: boolean;
+  fallbackOnError?: boolean;
+}) {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [resolvedSrc, isVideo, url]);
+
+  if (!url) return null;
+  if (isColorBackground(url)) {
+    return (
+      <div
+        className={className}
+        style={{ ...style, background: url }}
+      />
+    );
+  }
+  if (!resolvedSrc || failed) {
+    if (fallbackOnError) {
+      return (
+        <div
+          className={`${className || ""} bg-zinc-900/80 flex items-center justify-center`}
+          style={style}
+        >
+          {isVideo ? (
+            <Video className="w-4 h-4 text-slate-400" />
+          ) : (
+            <ImageIcon className="w-4 h-4 text-slate-500" />
+          )}
+        </div>
+      );
+    }
+    return null;
+  }
+
+  if (isVideo) {
+    return (
+      <video
+        key={resolvedSrc}
+        src={resolvedSrc}
+        preload={autoPlayVideo ? "auto" : "metadata"}
+        muted
+        autoPlay={autoPlayVideo}
+        loop={autoPlayVideo}
+        playsInline
+        onError={() => setFailed(true)}
+        className={className}
+        style={style}
+      />
+    );
+  }
+
+  return (
+    <img
+      key={resolvedSrc}
+      src={resolvedSrc}
+      alt=""
+      onError={() => setFailed(true)}
+      className={className}
+      style={style}
+      referrerPolicy="no-referrer"
+    />
+  );
+}
+
+function VideoThumbPreview({
+  src,
+  className,
+  playActive = false,
+}: {
+  src: string;
+  className?: string;
+  playActive?: boolean;
+}) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || failed || !src) return;
+    if (playActive) {
+      v.play().catch(() => {});
+    } else {
+      v.pause();
+    }
+  }, [playActive, failed, src]);
+
+  if (!src || failed) {
+    return (
+      <div className="w-full h-full bg-zinc-900/90 flex items-center justify-center">
+        <Video className="w-4 h-4 text-[#f5cc00]/75" />
+      </div>
+    );
+  }
+
+  return (
+    <video
+      ref={videoRef}
+      src={src}
+      preload="metadata"
+      muted
+      loop
+      playsInline
+      onMouseEnter={(e) => {
+        e.currentTarget.play().catch(() => {});
+      }}
+      onMouseLeave={(e) => {
+        if (!playActive) e.currentTarget.pause();
+      }}
+      onError={() => setFailed(true)}
+      className={className}
+    />
+  );
+}
+
 export default function OperatorDashboard() {
   const [isLive, setIsLive] = useState(true);
   const navigate = useNavigate();
@@ -615,6 +786,7 @@ export default function OperatorDashboard() {
   const bgFileInputRef = useRef<HTMLInputElement>(null);
 
   const [mediaMapping, setMediaMapping] = useState<Record<string, string>>({});
+  const [videoMediaKeys, setVideoMediaKeys] = useState<Set<string>>(() => new Set());
 
   const [customBackgrounds, setCustomBackgrounds] = useState<string[]>(() => {
     const saved =
@@ -625,7 +797,10 @@ export default function OperatorDashboard() {
       const parsed = JSON.parse(saved);
       if (Array.isArray(parsed)) {
         return parsed.filter(
-          (url) => typeof url === "string" && !url.startsWith("blob:"),
+          (url) =>
+            typeof url === "string" &&
+            !url.startsWith("blob:") &&
+            !isVideoUrl(url),
         );
       }
     } catch (e) {}
@@ -638,19 +813,38 @@ export default function OperatorDashboard() {
     const saved =
       getItemAccount("cp_custom_video_bgs", currentAccountId) ||
       localStorage.getItem("cp_custom_video_bgs");
-    if (!saved) return [];
+    const savedImgs =
+      getItemAccount("cp_custom_bgs", currentAccountId) ||
+      localStorage.getItem("cp_custom_bgs");
+    const migratedFromImgs: string[] = [];
+    try {
+      if (savedImgs) {
+        const parsedImgs = JSON.parse(savedImgs);
+        if (Array.isArray(parsedImgs)) {
+          parsedImgs.forEach((url) => {
+            if (typeof url === "string" && !url.startsWith("blob:") && isVideoUrl(url)) {
+              migratedFromImgs.push(url);
+            }
+          });
+        }
+      }
+    } catch {}
+    if (!saved) return migratedFromImgs;
     try {
       const parsed = JSON.parse(saved);
       if (Array.isArray(parsed)) {
-        return parsed.filter(
-          (url) => typeof url === "string" && !url.startsWith("blob:"),
+        return Array.from(
+          new Set([
+            ...parsed.filter((url) => typeof url === "string" && !url.startsWith("blob:")),
+            ...migratedFromImgs,
+          ]),
         );
       }
     } catch (e) {}
-    return [];
+    return migratedFromImgs;
   });
 
-  const prevBlobUrlsRef = useRef<string[]>([]);
+  const blobCacheRef = useRef<Map<string, { url: string; sig: string }>>(new Map());
 
   useEffect(() => {
     let active = true;
@@ -664,44 +858,92 @@ export default function OperatorDashboard() {
         if (!active) return;
 
         const mapping: Record<string, string> = {};
-        const createdUrls: string[] = [];
+        const nextVideoKeys = new Set<string>();
+        const activeSignatures = new Set<string>();
         const discoveredImages: string[] = [];
         const discoveredVideos: string[] = [];
 
+        const folderFileNames = new Set<string>();
+        [...(folderBgs.images || []), ...(folderBgs.videos || []), ...(savedBgs.images || []), ...(savedBgs.videos || [])].forEach((u) => {
+          if (typeof u === "string" && u.includes("/backgrounds/")) {
+            const fname = u.split("/").pop();
+            if (fname) folderFileNames.add(fname);
+          }
+        });
+
         list.forEach((item) => {
           try {
+            if (!(item.file instanceof Blob) || item.file.size <= 0) return;
+
+            const cleanPath = extractMediaPath(item.id);
+            const filename = cleanPath
+              ? cleanPath.substring(cleanPath.lastIndexOf("/") + 1)
+              : "";
+            const isVid =
+              item.mediaKind === "video" ||
+              item.type?.startsWith("video/") ||
+              isVideoExtension(item.name || cleanPath || item.id);
+
+            const sig = `${item.id}|${item.file.size}|${item.timestamp || 0}|${isVid ? "v" : "i"}`;
+            activeSignatures.add(item.id);
+
+            let cached = blobCacheRef.current.get(item.id);
             let localUrl = "";
-            if (item.file instanceof Blob && item.file.size > 0) {
-              localUrl = URL.createObjectURL(item.file);
-              createdUrls.push(localUrl);
+            if (cached && cached.sig === sig) {
+              localUrl = cached.url;
+            } else {
+              if (cached) {
+                const staleUrl = cached.url;
+                window.setTimeout(() => URL.revokeObjectURL(staleUrl), 500);
+              }
+              const targetMime =
+                item.file.type && item.file.type !== "application/octet-stream"
+                  ? item.file.type
+                  : item.type && item.type !== "application/octet-stream"
+                    ? item.type
+                    : inferMediaMime(item.name || cleanPath || item.id, isVid ? "video" : "image");
+              const typedBlob =
+                item.file.type === targetMime
+                  ? item.file
+                  : new Blob([item.file], { type: targetMime });
+              localUrl = URL.createObjectURL(typedBlob);
+              blobCacheRef.current.set(item.id, { url: localUrl, sig });
             }
+
             if (!localUrl) return;
 
+            if (isVid) {
+              nextVideoKeys.add(item.id);
+              nextVideoKeys.add(localUrl);
+              if (cleanPath) nextVideoKeys.add(cleanPath);
+              if (filename) nextVideoKeys.add(filename);
+            }
+
             mapping[item.id] = localUrl;
-            const cleanPath = extractMediaPath(item.id);
             if (cleanPath) {
               mapping[cleanPath] = localUrl;
-              const filename = cleanPath.substring(
-                cleanPath.lastIndexOf("/") + 1,
-              );
-              if (filename) mapping[filename] = localUrl;
+              if (filename) {
+                mapping[filename] = localUrl;
+                mapping[`/backgrounds/${filename}`] = localUrl;
+                mapping[`/local-media/${filename}`] = localUrl;
+              }
 
               if (
                 cleanPath.startsWith("/backgrounds/") ||
                 cleanPath.startsWith("/local-media/") ||
                 cleanPath.startsWith("/uploads/")
               ) {
-                const isVid =
-                  item.mediaKind === "video" ||
-                  item.type?.startsWith("video/") ||
-                  /\.(mp4|webm|ogg|mov|m4v)$/i.test(item.name || cleanPath);
+                const canonicalPath =
+                  cleanPath.startsWith("/local-media/") && filename && folderFileNames.has(filename)
+                    ? `/backgrounds/${filename}`
+                    : cleanPath;
                 if (isVid) {
-                  if (!discoveredVideos.includes(cleanPath)) {
-                    discoveredVideos.push(cleanPath);
+                  if (!discoveredVideos.includes(canonicalPath)) {
+                    discoveredVideos.push(canonicalPath);
                   }
                 } else {
-                  if (!discoveredImages.includes(cleanPath)) {
-                    discoveredImages.push(cleanPath);
+                  if (!discoveredImages.includes(canonicalPath)) {
+                    discoveredImages.push(canonicalPath);
                   }
                 }
               }
@@ -715,34 +957,51 @@ export default function OperatorDashboard() {
           }
         });
 
-        const oldUrls = prevBlobUrlsRef.current;
-        prevBlobUrlsRef.current = createdUrls;
-        setMediaMapping(mapping);
-        if (oldUrls.length > 0) {
-          window.setTimeout(() => {
-            oldUrls.forEach((u) => URL.revokeObjectURL(u));
-          }, 500);
+        for (const [key, entry] of blobCacheRef.current.entries()) {
+          if (!activeSignatures.has(key)) {
+            blobCacheRef.current.delete(key);
+            const staleUrl = entry.url;
+            window.setTimeout(() => URL.revokeObjectURL(staleUrl), 500);
+          }
         }
 
-        // Restore custom images and videos from the dedicated /backgrounds/ folder, OPFS/IndexedDB & persistent storage
-        const mergedImages = Array.from(
-          new Set([
-            ...(folderBgs.images || []),
-            ...(savedBgs.images || []),
-            ...discoveredImages,
-          ]),
-        ).filter((u) => typeof u === "string" && !u.startsWith("blob:"));
-        const mergedVideos = Array.from(
-          new Set([
-            ...(folderBgs.videos || []),
-            ...(savedBgs.videos || []),
-            ...discoveredVideos,
-          ]),
-        ).filter((u) => typeof u === "string" && !u.startsWith("blob:"));
+        setVideoMediaKeys(nextVideoKeys);
+        setMediaMapping(mapping);
+
+        // Restore and cleanly partition custom images vs videos (ensuring videos never end up in customBackgrounds <img> tags)
+        const allSavedAndDiscovered = [
+          ...(folderBgs.images || []),
+          ...(savedBgs.images || []),
+          ...discoveredImages,
+        ].filter((u) => typeof u === "string" && !u.startsWith("blob:"));
+
+        const allSavedAndDiscoveredVideos = [
+          ...(folderBgs.videos || []),
+          ...(savedBgs.videos || []),
+          ...discoveredVideos,
+        ].filter((u) => typeof u === "string" && !u.startsWith("blob:"));
+
+        const mergedImages: string[] = [];
+        const mergedVideosSet = new Set<string>(allSavedAndDiscoveredVideos);
+
+        allSavedAndDiscovered.forEach((u) => {
+          if (isVideoUrl(u, nextVideoKeys)) {
+            mergedVideosSet.add(u);
+          } else if (!mergedImages.includes(u)) {
+            mergedImages.push(u);
+          }
+        });
+
+        const mergedVideos = Array.from(mergedVideosSet);
 
         if (mergedImages.length > 0) {
           setCustomBackgrounds((prev) =>
-            Array.from(new Set([...mergedImages, ...prev])),
+            Array.from(
+              new Set([
+                ...mergedImages,
+                ...prev.filter((u) => !isVideoUrl(u, nextVideoKeys)),
+              ]),
+            ),
           );
         }
         if (mergedVideos.length > 0) {
@@ -762,15 +1021,17 @@ export default function OperatorDashboard() {
 
   useEffect(() => {
     return () => {
-      prevBlobUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
-      prevBlobUrlsRef.current = [];
+      for (const entry of blobCacheRef.current.values()) {
+        URL.revokeObjectURL(entry.url);
+      }
+      blobCacheRef.current.clear();
     };
   }, []);
 
   const resolveMedia = useCallback(
     (url?: string) => {
       if (!url) return "";
-      if (url.startsWith("data:")) return url;
+      if (url.startsWith("data:") || isColorBackground(url)) return url;
 
       const cleanPath = extractMediaPath(url);
       if (mediaMapping[url]) return mediaMapping[url];
@@ -778,18 +1039,23 @@ export default function OperatorDashboard() {
       const filename = cleanPath.split("/").pop();
       if (filename && mediaMapping[filename]) return mediaMapping[filename];
 
+      // /local-media/* lives only in OPFS/IndexedDB; avoid bogus 404 requests when unresolved
+      if (url.includes("/local-media/")) {
+        return "";
+      }
+
       if (url.startsWith("blob:")) {
         const stripped = url.replace(/^blob:/, "");
         if (stripped.startsWith("http://") || stripped.startsWith("https://")) {
           url = stripped;
+        } else {
+          return "";
         }
       }
 
       let processedUrl = url;
 
-      if (url.includes("/local-media/")) {
-        return cleanPath;
-      } else if (url.includes("/uploads/") || url.includes("/backgrounds/")) {
+      if (url.includes("/uploads/") || url.includes("/backgrounds/")) {
         if (cleanPath.startsWith("/")) {
           processedUrl = window.location.origin + cleanPath;
         } else {
@@ -834,40 +1100,20 @@ export default function OperatorDashboard() {
     [mediaMapping],
   );
 
-  const isVideo = (url?: string) => {
-    if (!url) return false;
-    const cleanUrl = url.toLowerCase();
+  const knownVideoKeySet = useMemo(() => {
+    const next = new Set<string>(videoMediaKeys);
+    customVideoBackgrounds.forEach((u) => {
+      next.add(u);
+      const fname = u.split("/").pop();
+      if (fname) next.add(fname);
+    });
+    return next;
+  }, [videoMediaKeys, customVideoBackgrounds]);
 
-    // Exclude common image formats to prevent false positives
-    if (
-      cleanUrl.endsWith(".png") ||
-      cleanUrl.endsWith(".jpg") ||
-      cleanUrl.endsWith(".jpeg") ||
-      cleanUrl.endsWith(".gif") ||
-      cleanUrl.endsWith(".webp") ||
-      cleanUrl.endsWith(".bmp") ||
-      cleanUrl.endsWith(".svg")
-    ) {
-      return false;
-    }
-
-    return (
-      cleanUrl.endsWith(".mp4") ||
-      cleanUrl.endsWith(".webm") ||
-      cleanUrl.endsWith(".ogg") ||
-      cleanUrl.endsWith(".mov") ||
-      cleanUrl.endsWith(".m4v") ||
-      cleanUrl.includes(".mp4?") ||
-      cleanUrl.includes(".webm?") ||
-      cleanUrl.includes(".ogg?") ||
-      cleanUrl.includes("mixkit.co/videos") ||
-      cleanUrl.startsWith("data:video") ||
-      cleanUrl.startsWith("blob:video") ||
-      cleanUrl.includes(".mp4") ||
-      cleanUrl.includes(".webm") ||
-      cleanUrl.includes(".ogg")
-    );
-  };
+  const isVideo = useCallback(
+    (url?: string) => isVideoUrl(url, knownVideoKeySet),
+    [knownVideoKeySet],
+  );
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
@@ -883,6 +1129,7 @@ export default function OperatorDashboard() {
       const newImages: string[] = [];
       const newVideos: string[] = [];
       const newMappings: Record<string, string> = {};
+      const newVideoKeys: string[] = [];
 
       // Try saving directly into the dedicated `/public/backgrounds/` folder on server first
       let serverUrls: string[] = [];
@@ -904,36 +1151,46 @@ export default function OperatorDashboard() {
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
         const isVid =
-          file.type.startsWith("video/") ||
-          /\.(mp4|webm|ogg|mov|m4v)$/i.test(file.name);
+          file.type.startsWith("video/") || isVideoExtension(file.name);
 
         const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
         const targetPath =
           serverUrls[i] ||
           `/local-media/${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${safeName}`;
         const filename = targetPath.substring(targetPath.lastIndexOf("/") + 1);
+        const resolvedMime =
+          file.type && file.type !== "application/octet-stream"
+            ? file.type
+            : inferMediaMime(file.name, isVid ? "video" : "image");
 
         // Save raw binary Blob into dedicated browser OPFS "backgrounds" folder + IndexedDB (zero base64/code)
-        const persistentBlob = await toPersistentBlob(
-          file,
-          file.type || (isVid ? "video/mp4" : "image/jpeg"),
-        );
+        const persistentBlob = await toPersistentBlob(file, resolvedMime);
 
-        await saveMedia(targetPath, persistentBlob, file.name, persistentBlob.type, {
+        await saveMedia(targetPath, persistentBlob, file.name, resolvedMime, {
           mediaKind: isVid ? "video" : "image",
         });
 
         const localObjectUrl = URL.createObjectURL(persistentBlob);
+        blobCacheRef.current.set(targetPath, {
+          url: localObjectUrl,
+          sig: `${targetPath}|${persistentBlob.size}|${Date.now()}|${isVid ? "v" : "i"}`,
+        });
         newMappings[targetPath] = localObjectUrl;
         newMappings[filename] = localObjectUrl;
+        newMappings[`/backgrounds/${filename}`] = localObjectUrl;
+        newMappings[`/local-media/${filename}`] = localObjectUrl;
 
         if (isVid) {
+          newVideoKeys.push(targetPath, filename, localObjectUrl);
           newVideos.push(targetPath);
         } else {
           newImages.push(targetPath);
         }
       }
 
+      if (newVideoKeys.length > 0) {
+        setVideoMediaKeys((prev) => new Set([...prev, ...newVideoKeys]));
+      }
       if (Object.keys(newMappings).length > 0) {
         setMediaMapping((prev) => ({ ...prev, ...newMappings }));
       }
@@ -4202,62 +4459,17 @@ export default function OperatorDashboard() {
     }
   };
 
+  const skipNextActiveBgSyncRef = useRef<string | null>(null);
+
   const handleBackgroundSelect = (bg: string) => {
+    skipNextActiveBgSyncRef.current = bg;
     setActiveBackground(bg);
     if (cameraBgEnabled) {
       setCameraBgEnabled(false);
       localStorage.setItem("cp_settings_camera_bg_enabled", "false");
     }
 
-    // Identify the active item's ID
-    const activeId = previewSlide?.parentId || selectedSong?.id;
-
-    // 1. If currently in editing mode (editingItem is present), also set its backgroundOverride
-    if (editingItem) {
-      setEditingItem({ ...editingItem, backgroundOverride: bg });
-    }
-
-    if (activeId) {
-      // 2. Find and update the active schedule item
-      const hasSchedItem = schedule.find(
-        (s) => s.id === activeId || s.songId === activeId,
-      );
-      if (hasSchedItem) {
-        const updatedSchedule = schedule.map((s) => {
-          if (s.id === activeId || s.songId === activeId) {
-            return { ...s, backgroundOverride: bg };
-          }
-          return s;
-        });
-        setSchedule(updatedSchedule);
-        localStorage.setItem(
-          "cp_last_schedule",
-          JSON.stringify(updatedSchedule),
-        );
-      }
-
-      // 3. Find and update the selected song in memory
-      if (selectedSong && selectedSong.id === activeId) {
-        const updatedSong = { ...selectedSong, backgroundOverride: bg };
-        setSelectedSong(updatedSong as any);
-      }
-
-      // 4. Update the song in the song library database and sync
-      const existsInLibrary = librarySongs.some((ls) => ls.id === activeId);
-      if (existsInLibrary) {
-        const updatedSongsList = librarySongs.map((ls) => {
-          if (ls.id === activeId) {
-            return { ...ls, backgroundOverride: bg, updatedAt: Date.now() };
-          }
-          return ls;
-        });
-        setLibrarySongs(updatedSongsList);
-        savePersistentSongs(currentAccountId, updatedSongsList);
-        syncSongsToBackend(updatedSongsList);
-      }
-    }
-
-    // 5. Update the live slide and preview slide immediately on 1st click
+    // Build and broadcast the live slide FIRST so Projector/OBS/Mobile Share update instantaneously
     const baseSlide = previewSlide || currentSlide || {
       content: "",
       title: "",
@@ -4274,10 +4486,56 @@ export default function OperatorDashboard() {
     setPreviewSlide(updatedSlide);
     standbySlide.current = updatedSlide;
 
-    // Only replace live output if NO masterOverride (logo/black/clear/qr) is active;
-    // when an override IS active, the activeBackground effect keeps override & Mobile Share synced.
     if (isLive && !masterOverride) {
       changeSlide(updatedSlide);
+    }
+
+    // Identify the active item's ID and persist item overrides asynchronously without blocking slide switch
+    const activeId = previewSlide?.parentId || selectedSong?.id;
+
+    if (editingItem) {
+      setEditingItem({ ...editingItem, backgroundOverride: bg });
+    }
+
+    if (activeId) {
+      const hasSchedItem = schedule.find(
+        (s) => s.id === activeId || s.songId === activeId,
+      );
+      if (hasSchedItem) {
+        const updatedSchedule = schedule.map((s) => {
+          if (s.id === activeId || s.songId === activeId) {
+            return { ...s, backgroundOverride: bg };
+          }
+          return s;
+        });
+        setSchedule(updatedSchedule);
+        try {
+          localStorage.setItem(
+            "cp_last_schedule",
+            JSON.stringify(updatedSchedule),
+          );
+        } catch {}
+      }
+
+      if (selectedSong && selectedSong.id === activeId) {
+        const updatedSong = { ...selectedSong, backgroundOverride: bg };
+        setSelectedSong(updatedSong as any);
+      }
+
+      const existsInLibrary = librarySongs.some((ls) => ls.id === activeId);
+      if (existsInLibrary) {
+        const updatedSongsList = librarySongs.map((ls) => {
+          if (ls.id === activeId) {
+            return { ...ls, backgroundOverride: bg, updatedAt: Date.now() };
+          }
+          return ls;
+        });
+        setLibrarySongs(updatedSongsList);
+        window.setTimeout(() => {
+          savePersistentSongs(currentAccountId, updatedSongsList);
+          syncSongsToBackend(updatedSongsList);
+        }, 0);
+      }
     }
   };
 
@@ -4429,14 +4687,53 @@ export default function OperatorDashboard() {
 
   // Sync background changes to standby and live overrides
   useEffect(() => {
+    if (skipNextActiveBgSyncRef.current === activeBackground) {
+      skipNextActiveBgSyncRef.current = null;
+      if (
+        isLive &&
+        (masterOverride === "clear" ||
+          masterOverride === "logo" ||
+          masterOverride === "qr")
+      ) {
+        if (masterOverride === "clear") {
+          changeSlide({
+            content: "",
+            title: "",
+            background: activeBackground,
+            type: "announcement",
+          });
+        } else if (masterOverride === "logo") {
+          changeSlide({
+            content: "",
+            title: "",
+            background: activeBackground,
+            type: "logo",
+          });
+        } else if (masterOverride === "qr") {
+          changeSlide({
+            content: getPublicUrl(`/projector?mode=share&account=${currentAccountId}`),
+            title: "REMOTE CONTROL",
+            background: activeBackground,
+            type: "qr",
+          });
+        }
+      }
+      return;
+    }
+
     if (standbySlide.current) {
       standbySlide.current = {
         ...standbySlide.current,
         background: activeBackground,
+        backgroundOverride: activeBackground,
       };
     }
     if (previewSlide) {
-      setPreviewSlide({ ...previewSlide, background: activeBackground });
+      setPreviewSlide({
+        ...previewSlide,
+        background: activeBackground,
+        backgroundOverride: activeBackground,
+      });
     }
 
     if (isLive && !masterOverride) {
@@ -6151,15 +6448,17 @@ export default function OperatorDashboard() {
               <div className="flex gap-3 overflow-x-auto pb-2 custom-scrollbar">
                 {[...BACKGROUNDS, ...customBackgrounds].map((bg, idx) => (
                   <button
-                    key={idx}
+                    key={bg || idx}
                     onClick={() => handleBackgroundSelect(bg)}
-                    className={`slide-canvas-preserve h-14 aspect-video rounded-lg overflow-hidden border transition-all flex-shrink-0 relative group ${!cameraBgEnabled && activeBackground === bg ? "border-[#f5cc00] scale-95 shadow-[0_0_12px_rgba(245,204,0,0.35)]" : "border-[#27272a] opacity-65 hover:opacity-100"}`}
+                    className={`slide-canvas-preserve h-14 aspect-video rounded-lg overflow-hidden border transition-all flex-shrink-0 relative group bg-black/40 ${!cameraBgEnabled && activeBackground === bg ? "border-[#f5cc00] scale-95 shadow-[0_0_12px_rgba(245,204,0,0.35)]" : "border-[#27272a] opacity-65 hover:opacity-100"}`}
                   >
-                    <img
-                      src={resolveMedia(bg)}
-                      alt="bg"
+                    <SafeBackgroundMedia
+                      url={bg}
+                      resolvedSrc={resolveMedia(bg)}
+                      isVideo={isVideo(bg)}
+                      autoPlayVideo={false}
+                      fallbackOnError={true}
                       className="w-full h-full object-cover"
-                      referrerPolicy="no-referrer"
                     />
                     <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity" />
                   </button>
@@ -6169,16 +6468,13 @@ export default function OperatorDashboard() {
               <div className="flex gap-3 overflow-x-auto pb-2 custom-scrollbar">
                 {customVideoBackgrounds.map((bg, idx) => (
                   <button
-                    key={idx}
+                    key={bg || idx}
                     onClick={() => handleBackgroundSelect(bg)}
                     className={`slide-canvas-preserve h-14 aspect-video rounded-lg overflow-hidden border transition-all flex-shrink-0 relative group bg-black/40 ${!cameraBgEnabled && activeBackground === bg ? "border-[#f5cc00] scale-95 shadow-[0_0_12px_rgba(245,204,0,0.35)]" : "border-[#27272a] opacity-65 hover:opacity-100"}`}
                   >
-                    <video
+                    <VideoThumbPreview
                       src={resolveMedia(bg)}
-                      muted
-                      autoPlay
-                      loop
-                      playsInline
+                      playActive={!cameraBgEnabled && activeBackground === bg}
                       className="w-full h-full object-cover pointer-events-none"
                     />
                     <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity" />
@@ -6248,23 +6544,12 @@ export default function OperatorDashboard() {
                             activeBackground
                           : activeBackground;
                       if (!logoBg || logoBg === "#000000" || logoBg === "transparent") return null;
-                      return isVideo(logoBg) ? (
-                        <video
-                          key={logoBg}
-                          src={resolveMedia(logoBg)}
-                          muted
-                          autoPlay
-                          loop
-                          playsInline
+                      return (
+                        <SafeBackgroundMedia
+                          url={logoBg}
+                          resolvedSrc={resolveMedia(logoBg)}
+                          isVideo={isVideo(logoBg)}
                           className="absolute inset-0 w-full h-full object-cover opacity-85 brightness-[0.8] z-0"
-                        />
-                      ) : (
-                        <img
-                          key={logoBg}
-                          src={resolveMedia(logoBg)}
-                          alt="bg"
-                          className="absolute inset-0 w-full h-full object-cover opacity-85 brightness-80 z-0"
-                          referrerPolicy="no-referrer"
                         />
                       );
                     })()}
@@ -6284,26 +6569,14 @@ export default function OperatorDashboard() {
                 <>
                   {!(cameraBgEnabled && chromaKeyColor !== "green") &&
                     !lowerThirdMode &&
-                    activeBackground &&
-                    (isVideo(activeBackground) ? (
-                      <video
-                        key={activeBackground}
-                        src={resolveMedia(activeBackground)}
-                        muted
-                        autoPlay
-                        loop
-                        playsInline
+                    activeBackground && (
+                      <SafeBackgroundMedia
+                        url={activeBackground}
+                        resolvedSrc={resolveMedia(activeBackground)}
+                        isVideo={isVideo(activeBackground)}
                         className="absolute inset-0 w-full h-full object-cover opacity-85 brightness-[0.8] z-0"
                       />
-                    ) : (
-                      <img
-                        key={activeBackground}
-                        src={resolveMedia(activeBackground)}
-                        alt="bg"
-                        className="absolute inset-0 w-full h-full object-cover opacity-85 brightness-80 z-0"
-                        referrerPolicy="no-referrer"
-                      />
-                    ))}
+                    )}
                   <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-2 pointer-events-none">
                     <div className="bg-white p-1.5 rounded shadow-md mb-1">
                       <QRCodeSVG
@@ -6333,26 +6606,14 @@ export default function OperatorDashboard() {
                 <>
                   {!(cameraBgEnabled && chromaKeyColor !== "green") &&
                     !lowerThirdMode &&
-                    activeBackground &&
-                    (isVideo(activeBackground) ? (
-                      <video
-                        key={activeBackground}
-                        src={resolveMedia(activeBackground)}
-                        muted
-                        autoPlay
-                        loop
-                        playsInline
+                    activeBackground && (
+                      <SafeBackgroundMedia
+                        url={activeBackground}
+                        resolvedSrc={resolveMedia(activeBackground)}
+                        isVideo={isVideo(activeBackground)}
                         className="absolute inset-0 w-full h-full object-cover opacity-85 brightness-[0.8]"
                       />
-                    ) : (
-                      <img
-                        key={activeBackground}
-                        src={resolveMedia(activeBackground)}
-                        alt="bg"
-                        className="absolute inset-0 w-full h-full object-cover opacity-85 brightness-80"
-                        referrerPolicy="no-referrer"
-                      />
-                    ))}
+                    )}
                 </>
               ) : (
                 <>
@@ -6397,13 +6658,11 @@ export default function OperatorDashboard() {
                           ? activeSlide.bgPositionY
                           : 0;
 
-                      return isVideo(bg) ? (
-                        <video
-                          src={resolveMedia(bg)}
-                          muted
-                          autoPlay
-                          loop
-                          playsInline
+                      return (
+                        <SafeBackgroundMedia
+                          url={bg}
+                          resolvedSrc={resolveMedia(bg)}
+                          isVideo={isVideo(bg)}
                           className="absolute inset-0 w-full h-full"
                           style={{
                             opacity: bgOpacityVal,
@@ -6412,20 +6671,6 @@ export default function OperatorDashboard() {
                             filter: `brightness(${bgBrightnessVal}) blur(${bgBlurVal}px)`,
                             transform: `scale(${bgScaleVal})`,
                           }}
-                        />
-                      ) : (
-                        <img
-                          src={resolveMedia(bg)}
-                          alt="bg"
-                          className="absolute inset-0 w-full h-full"
-                          style={{
-                            opacity: bgOpacityVal,
-                            objectFit: bgFitVal as any,
-                            objectPosition: `${50 + bgPositionXVal}% ${50 + bgPositionYVal}%`,
-                            filter: `brightness(${bgBrightnessVal}) blur(${bgBlurVal}px)`,
-                            transform: `scale(${bgScaleVal})`,
-                          }}
-                          referrerPolicy="no-referrer"
                         />
                       );
                     })()}
@@ -6762,21 +7007,19 @@ export default function OperatorDashboard() {
 
                         {slide.logoLeftUrl && (
                           <div className="absolute top-2 left-2 z-[15] pointer-events-none">
-                            <img
+                            <SafeImg
                               src={resolveMedia(slide.logoLeftUrl)}
                               alt="Left Logo"
                               className="w-10 h-10 object-contain rounded-md drop-shadow"
-                              referrerPolicy="no-referrer"
                             />
                           </div>
                         )}
                         {slide.logoRightUrl && (
                           <div className="absolute top-2 right-2 z-[15] pointer-events-none">
-                            <img
+                            <SafeImg
                               src={resolveMedia(slide.logoRightUrl)}
                               alt="Right Logo"
                               className="w-10 h-10 object-contain rounded-md drop-shadow"
-                              referrerPolicy="no-referrer"
                             />
                           </div>
                         )}
@@ -6786,11 +7029,10 @@ export default function OperatorDashboard() {
                             <div
                               className={`absolute top-2 z-[15] pointer-events-none ${slide.logoPosition === "left" ? "left-2" : "right-2"}`}
                             >
-                              <img
+                              <SafeImg
                                 src={resolveMedia(slide.logoUrl)}
                                 alt="Slide Logo"
                                 className="w-10 h-10 object-contain rounded-md drop-shadow"
-                                referrerPolicy="no-referrer"
                               />
                             </div>
                           )}
@@ -7712,11 +7954,13 @@ export default function OperatorDashboard() {
                                   }}
                                 >
                                   {media.type === "image" && (
-                                    <img
-                                      src={resolveMedia(media.url)}
+                                    <SafeBackgroundMedia
+                                      url={media.url}
+                                      resolvedSrc={resolveMedia(media.url)}
+                                      isVideo={isVideo(media.url)}
+                                      autoPlayVideo={false}
+                                      fallbackOnError={true}
                                       className="absolute inset-0 w-full h-full object-cover opacity-60 pointer-events-none"
-                                      referrerPolicy="no-referrer"
-                                      alt=""
                                     />
                                   )}
                                   <div className="absolute inset-0 bg-gradient-to-t from-black via-black/40 to-transparent z-[1]" />
@@ -8255,11 +8499,10 @@ export default function OperatorDashboard() {
                                           : "border-zinc-800 opacity-70 hover:opacity-100"
                                       }`}
                                     >
-                                      <img
+                                      <SafeImg
                                         src={resolveMedia(bg)}
                                         alt={`Media ${idx}`}
                                         className="w-full h-full object-cover"
-                                        referrerPolicy="no-referrer"
                                       />
                                       {isLeft && (
                                         <div className="absolute top-0.5 left-0.5 bg-blue-600 text-white text-[6px] px-0.5 rounded-sm font-black uppercase text-center leading-none py-0.5">
@@ -9175,9 +9418,7 @@ export default function OperatorDashboard() {
 
                           <div className="grid grid-cols-1 gap-2.5 max-h-[500px] overflow-y-auto custom-scrollbar pr-1">
                             {MASTER_THEMES.map((theme, tIdx) => {
-                              const isSolid =
-                                theme.background.startsWith("#") ||
-                                theme.background === "transparent";
+                              const isSolid = isColorBackground(theme.background);
                               return (
                                 <button
                                   key={tIdx}
@@ -9220,11 +9461,12 @@ export default function OperatorDashboard() {
                                     }}
                                   >
                                     {!isSolid && (
-                                      <img
-                                        src={theme.background}
+                                      <SafeBackgroundMedia
+                                        url={theme.background}
+                                        resolvedSrc={resolveMedia(theme.background)}
+                                        isVideo={isVideo(theme.background)}
+                                        autoPlayVideo={false}
                                         className="absolute inset-0 w-full h-full object-cover opacity-60"
-                                        referrerPolicy="no-referrer"
-                                        alt=""
                                       />
                                     )}
                                     <div className="absolute inset-0 flex flex-col items-center justify-center p-0.5 z-10">
@@ -9444,11 +9686,13 @@ export default function OperatorDashboard() {
                                     }}
                                   >
                                     {media.type === "image" && (
-                                      <img
-                                        src={resolveMedia(media.url)}
+                                      <SafeBackgroundMedia
+                                        url={media.url}
+                                        resolvedSrc={resolveMedia(media.url)}
+                                        isVideo={isVideo(media.url)}
+                                        autoPlayVideo={false}
+                                        fallbackOnError={true}
                                         className="absolute inset-0 w-full h-full object-cover opacity-60 pointer-events-none"
-                                        referrerPolicy="no-referrer"
-                                        alt=""
                                       />
                                     )}
                                     <div className="absolute inset-0 bg-gradient-to-t from-black via-black/40 to-transparent z-[1]" />
@@ -9946,11 +10190,10 @@ export default function OperatorDashboard() {
                                             : "border-[#27272a] opacity-75 hover:opacity-100"
                                         }`}
                                       >
-                                        <img
+                                        <SafeImg
                                           src={resolveMedia(bg)}
                                           alt={`Media ${idx}`}
                                           className="w-full h-full object-cover"
-                                          referrerPolicy="no-referrer"
                                         />
                                         {isLeft && (
                                           <div className="absolute top-0.5 left-0.5 bg-[#f5cc00] text-[#000000] text-[7px] px-0.5 rounded-sm font-black uppercase text-center leading-none py-0.5">
@@ -10556,13 +10799,11 @@ export default function OperatorDashboard() {
                                 const topPct =
                                   50 + bgPositionYVal - heightPct / 2;
 
-                                const mediaComponent = isVideo(bg) ? (
-                                  <video
-                                    src={resolveMedia(bg)}
-                                    muted
-                                    autoPlay
-                                    loop
-                                    playsInline
+                                const mediaComponent = (
+                                  <SafeBackgroundMedia
+                                    url={bg}
+                                    resolvedSrc={resolveMedia(bg)}
+                                    isVideo={isVideo(bg)}
                                     className={
                                       isEditBgActive
                                         ? "w-full h-full object-cover"
@@ -10579,28 +10820,6 @@ export default function OperatorDashboard() {
                                             transform: `scale(${bgScaleVal})`,
                                           }
                                     }
-                                  />
-                                ) : (
-                                  <img
-                                    src={resolveMedia(bg)}
-                                    alt="bg"
-                                    className={
-                                      isEditBgActive
-                                        ? "w-full h-full object-cover"
-                                        : "absolute inset-0 w-full h-full z-0 pointer-events-none"
-                                    }
-                                    style={
-                                      isEditBgActive
-                                        ? {}
-                                        : {
-                                            opacity: bgOpacityVal,
-                                            objectFit: bgFitVal as any,
-                                            objectPosition: `${50 + bgPositionXVal}% ${50 + bgPositionYVal}%`,
-                                            filter: `brightness(${bgBrightnessVal}) blur(${bgBlurVal}px)`,
-                                            transform: `scale(${bgScaleVal})`,
-                                          }
-                                    }
-                                    referrerPolicy="no-referrer"
                                   />
                                 );
 
@@ -10725,21 +10944,19 @@ export default function OperatorDashboard() {
 
                             {editingItem.logoLeftUrl && (
                               <div className="absolute top-4 left-4 z-[15] pointer-events-none">
-                                <img
+                                <SafeImg
                                   src={resolveMedia(editingItem.logoLeftUrl)}
                                   alt="Left Logo"
                                   className="w-14 h-14 object-contain rounded-md drop-shadow"
-                                  referrerPolicy="no-referrer"
                                 />
                               </div>
                             )}
                             {editingItem.logoRightUrl && (
                               <div className="absolute top-4 right-4 z-[15] pointer-events-none">
-                                <img
+                                <SafeImg
                                   src={resolveMedia(editingItem.logoRightUrl)}
                                   alt="Right Logo"
                                   className="w-14 h-14 object-contain rounded-md drop-shadow"
-                                  referrerPolicy="no-referrer"
                                 />
                               </div>
                             )}
@@ -10749,11 +10966,10 @@ export default function OperatorDashboard() {
                                 <div
                                   className={`absolute top-4 z-[15] pointer-events-none ${editingItem.logoPosition === "left" ? "left-4" : "right-4"}`}
                                 >
-                                  <img
+                                  <SafeImg
                                     src={resolveMedia(editingItem.logoUrl)}
                                     alt="Slide Logo"
                                     className="w-14 h-14 object-contain rounded-md drop-shadow"
-                                    referrerPolicy="no-referrer"
                                   />
                                 </div>
                               )}
@@ -11423,7 +11639,7 @@ export default function OperatorDashboard() {
                   </div>
                   <div className="min-w-0">
                     <div className="text-[9px] text-slate-400 uppercase font-bold tracking-wider">
-                      Socket Lokal
+                      Perangkat Terhubung
                     </div>
                     <div className="text-[11px] font-black text-slate-100 tabular-nums">
                       {clientCount} Terhubung
@@ -13773,20 +13989,18 @@ export default function OperatorDashboard() {
                               className="slide-canvas-preserve relative aspect-video group rounded-xl overflow-hidden border border-[#27272a] bg-black"
                             >
                               {isVid ? (
-                                <video
+                                <VideoThumbPreview
                                   src={resolveMedia(bg)}
-                                  muted
-                                  autoPlay
-                                  loop
-                                  playsInline
                                   className="w-full h-full object-cover opacity-80"
                                 />
                               ) : (
-                                <img
-                                  src={resolveMedia(bg)}
-                                  alt="custom"
+                                <SafeBackgroundMedia
+                                  url={bg}
+                                  resolvedSrc={resolveMedia(bg)}
+                                  isVideo={false}
+                                  autoPlayVideo={false}
+                                  fallbackOnError={true}
                                   className="w-full h-full object-cover"
-                                  referrerPolicy="no-referrer"
                                 />
                               )}
                               <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
