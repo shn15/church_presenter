@@ -74,6 +74,10 @@ import {
   Check,
   Users,
   Wifi,
+  AlertTriangle,
+  CheckCircle2,
+  Info,
+  X,
 } from "lucide-react";
 import {
   CameraFeed,
@@ -129,6 +133,14 @@ import {
 } from "../../lib/appStorage";
 import { hasNodeBackend } from "../../lib/backendEnv";
 import { CLOUD_SYNC_BROKER_COUNT } from "../../lib/cloudSync";
+import {
+  SUPPORTED_PROJECT_ACCEPT,
+  ProjectFileMeta,
+  buildProjectFileBlob,
+  parseProjectOrPresentationFile,
+  sanitizeProjectFileName,
+  triggerBlobDownload,
+} from "../../lib/projectFileHandler";
 
 const isLightBg = (bg: string | undefined): boolean => {
   if (!bg) return false; // Default background is black (dark)
@@ -787,6 +799,7 @@ export default function OperatorDashboard() {
   const bgFileInputRef = useRef<HTMLInputElement>(null);
 
   const [mediaMapping, setMediaMapping] = useState<Record<string, string>>({});
+  const [localMediaTick, setLocalMediaTick] = useState(0);
   const [videoMediaKeys, setVideoMediaKeys] = useState<Set<string>>(() => new Set());
 
   const [customBackgrounds, setCustomBackgrounds] = useState<string[]>(() => {
@@ -1018,7 +1031,7 @@ export default function OperatorDashboard() {
     return () => {
       active = false;
     };
-  }, [currentAccountId, mediaUpdateTick]);
+  }, [currentAccountId, mediaUpdateTick, localMediaTick]);
 
   useEffect(() => {
     return () => {
@@ -1341,40 +1354,120 @@ export default function OperatorDashboard() {
   const [presentationName, setPresentationName] = useState("");
   const [showOpenModal, setShowOpenModal] = useState(false);
   const [isUploadingSchedule, setIsUploadingSchedule] = useState(false);
+  const [isSavingProject, setIsSavingProject] = useState(false);
+  const [openProjectError, setOpenProjectError] = useState<string | null>(null);
+  const [lastLoadedProjectMeta, setLastLoadedProjectMeta] =
+    useState<ProjectFileMeta | null>(null);
   const [saveFileName, setSaveFileName] = useState("jadwal_ibadah");
 
-  const handleUploadScheduleFile = async (file: File) => {
-    setIsUploadingSchedule(true);
-    const formData = new FormData();
-    formData.append("file", file);
+  const handleUploadScheduleFile = useCallback(
+    async (file: File) => {
+      setIsUploadingSchedule(true);
+      setOpenProjectError(null);
 
-    try {
-      const response = await fetch("/api/import/schedule-file", {
-        method: "POST",
-        body: formData,
-      });
+      try {
+        let importedSchedule: ScheduleItem[] = [];
+        let importedMeta: ProjectFileMeta | null = null;
+        let clientErr: Error | null = null;
 
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.error || "Gagal membongkar file presentasi.");
-      }
+        // 1. Always parse client-side first (instant, works offline & on Vercel/static hosting without 404)
+        try {
+          const parsed = await parseProjectOrPresentationFile(file);
+          importedSchedule = parsed.schedule;
+          importedMeta = parsed.meta;
+        } catch (err: any) {
+          clientErr = err instanceof Error ? err : new Error(String(err));
+        }
 
-      const resData = await response.json();
-      if (resData.success && Array.isArray(resData.schedule)) {
-        setSchedule(resData.schedule);
+        // 2. Fallback to backend endpoint only if client-side parsing failed AND Express backend exists
+        if ((!importedMeta || (importedSchedule.length === 0 && clientErr)) && hasNodeBackend()) {
+          const formData = new FormData();
+          formData.append("file", file);
+          const response = await fetch("/api/import/schedule-file", {
+            method: "POST",
+            body: formData,
+          });
+          const ct = response.headers.get("content-type") || "";
+          if (response.ok && ct.includes("application/json")) {
+            const resData = await response.json();
+            if (resData.success && Array.isArray(resData.schedule)) {
+              importedSchedule = resData.schedule;
+              importedMeta = {
+                format: file.name.split(".").pop()?.toLowerCase() || "file",
+                projectName: file.name.replace(/\.[^/.]+$/, ""),
+                importedCount: resData.schedule.length,
+              };
+              clientErr = null;
+            }
+          } else if (ct.includes("application/json")) {
+            const errData = await response.json().catch(() => ({}));
+            if (errData?.error) {
+              clientErr = new Error(errData.error);
+            }
+          }
+        }
+
+        if (clientErr && !importedMeta) {
+          throw clientErr;
+        }
+
+        const normalizedSchedule = importedSchedule.map((item) =>
+          ensureSongTitleAndVerseSlides(item),
+        );
+
+        setSchedule(normalizedSchedule);
+        if (importedMeta?.projectName) {
+          setSaveFileName(importedMeta.projectName);
+        }
+        setLastLoadedProjectMeta(importedMeta);
+        if ((importedMeta?.mediaSavedCount || 0) > 0) {
+          setLocalMediaTick((t) => t + 1);
+        }
         setShowOpenModal(false);
         setActiveTab("schedule");
-        alert(`Berhasil memuat jadwal dengan ${resData.schedule.length} item!`);
-      } else {
-        alert("Berkas berhasil diproses tetapi datanya kosong.");
+        if (normalizedSchedule.length === 0) {
+          showToast(
+            `Proyek "${file.name}" berhasil dibuka (jadwal kosong).`,
+            "info",
+          );
+        } else {
+          showToast(
+            `Berhasil memuat "${file.name}" (${normalizedSchedule.length} item)!`,
+            "success",
+          );
+        }
+      } catch (err: any) {
+        const message =
+          err?.message || "Format file tidak dikenali atau berkas rusak.";
+        console.error("Gagal membaca file proyek/presentasi:", err);
+        setOpenProjectError(message);
+        showToast("Gagal membuka file: " + message, "warn");
+      } finally {
+        setIsUploadingSchedule(false);
       }
-    } catch (err: any) {
-      console.error("Gagal mengunggah file presentasi:", err);
-      alert("Gagal membaca berkas: " + err.message);
-    } finally {
-      setIsUploadingSchedule(false);
-    }
-  };
+    },
+    [],
+  );
+
+  // Support OS file launch (Chromium/Edge PWA file_handlers for .chr / .ewsx / .ews / .ewp)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const launchQueue = (window as any).launchQueue;
+    if (!launchQueue || typeof launchQueue.setConsumer !== "function") return;
+    try {
+      launchQueue.setConsumer(async (launchParams: any) => {
+        const files = launchParams?.files;
+        if (!Array.isArray(files) || files.length === 0) return;
+        for (const handle of files) {
+          if (handle && typeof handle.getFile === "function") {
+            const file: File = await handle.getFile();
+            await handleUploadScheduleFile(file);
+            break;
+          }
+        }
+      });
+    } catch {}
+  }, [handleUploadScheduleFile]);
   const [activeTab, setActiveTab] = useState<
     "library" | "bible" | "schedule" | "presentations"
   >("library");
@@ -1677,20 +1770,55 @@ export default function OperatorDashboard() {
   const [actionHistoryIdx, setActionHistoryIdx] = useState<number>(-1);
   const isTraversingHistory = useRef(false);
 
-  // Toast notifications state
+  // Toast notifications state (rendered above all modals at z-[400])
+  const toastIdRef = useRef(0);
   const [toasts, setToasts] = useState<
-    Array<{ id: number; text: string; type: "info" | "success" | "warn" }>
+    Array<{
+      id: number;
+      text: string;
+      type: "info" | "success" | "warn" | "error";
+    }>
   >([]);
-  const showToast = (
-    text: string,
-    type: "info" | "success" | "warn" = "info",
-  ) => {
-    const id = Date.now();
-    setToasts((prev) => [...prev, { id, text, type }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4000);
-  };
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+  const showToast = useCallback(
+    (
+      text: string,
+      type: "info" | "success" | "warn" | "error" = "info",
+    ) => {
+      const id = ++toastIdRef.current;
+      setToasts((prev) => [...prev.slice(-4), { id, text, type }]);
+      const duration = type === "error" || type === "warn" ? 5500 : 3800;
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, duration);
+    },
+    [],
+  );
+
+  // In-app confirmation dialog (replaces native browser confirm())
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    cancelLabel?: string;
+    tone?: "danger" | "warn" | "default";
+    onConfirm: () => void;
+  } | null>(null);
+  const openConfirmDialog = useCallback(
+    (opts: {
+      title: string;
+      message: string;
+      confirmLabel?: string;
+      cancelLabel?: string;
+      tone?: "danger" | "warn" | "default";
+      onConfirm: () => void;
+    }) => {
+      setConfirmDialog(opts);
+    },
+    [],
+  );
 
   // Media library & Audio monitors modals state
   const [showMediaLibraryModal, setShowMediaLibraryModal] = useState(false);
@@ -5993,9 +6121,18 @@ export default function OperatorDashboard() {
                               <button
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  if (confirm("Apakah anda yakin ingin menghapus presentasi ini?")) {
-                                    setLibraryPresentations(prev => prev.filter(p => p.id !== pres.id));
-                                  }
+                                  openConfirmDialog({
+                                    title: "Hapus Presentasi",
+                                    message: `Apakah Anda yakin ingin menghapus presentasi "${pres.title}"?`,
+                                    confirmLabel: "Ya, Hapus",
+                                    tone: "danger",
+                                    onConfirm: () => {
+                                      setLibraryPresentations((prev) =>
+                                        prev.filter((p) => p.id !== pres.id),
+                                      );
+                                      showToast("Presentasi berhasil dihapus.", "success");
+                                    },
+                                  });
                                 }}
                                 className="px-2 bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/30 rounded-md text-rose-200 flex items-center justify-center transition-all"
                                 title="Hapus presentasi"
@@ -6283,7 +6420,7 @@ export default function OperatorDashboard() {
                     };
                     setEditingItem(item as ScheduleItem);
                   } else {
-                    alert("Select a song/item first to edit.");
+                    showToast("Pilih lagu atau item terlebih dahulu untuk diedit.", "warn");
                   }
                 }}
                 className="px-3 py-1 bg-[#09090b] border border-[#27272a] rounded-lg text-[9px] font-bold text-slate-200 hover:text-[#f5cc00] hover:border-[#cca000]/60 transition-all uppercase tracking-tighter flex items-center gap-1"
@@ -6291,7 +6428,7 @@ export default function OperatorDashboard() {
                 <Edit2 className="w-2.5 h-2.5 text-[#cca000]" /> Edit Builder
               </button>
               <button
-                onClick={() => alert("Chord chart toggled")}
+                onClick={() => showToast("Tampilan chord chart diubah.", "info")}
                 className="px-3 py-1 bg-[#09090b] border border-[#27272a] rounded-lg text-[9px] font-bold text-slate-200 hover:text-[#f5cc00] hover:border-[#cca000]/60 transition-all uppercase tracking-tighter"
               >
                 Chords
@@ -8891,8 +9028,9 @@ export default function OperatorDashboard() {
                                               JSON.stringify(newSched),
                                             );
                                           } else {
-                                            alert(
+                                            showToast(
                                               "Teks terlalu pendek untuk dipecah menjadi dua.",
+                                              "warn",
                                             );
                                           }
                                         }
@@ -8977,8 +9115,9 @@ export default function OperatorDashboard() {
                                       type="button"
                                       onClick={() => {
                                         if (editingItem.verses.length <= 1) {
-                                          alert(
+                                          showToast(
                                             "Presentasi harus memiliki minimal satu slide!",
+                                            "warn",
                                           );
                                           return;
                                         }
@@ -11829,17 +11968,17 @@ export default function OperatorDashboard() {
                 </div>
 
                 <h4 className="text-xs font-black text-slate-100 mt-4 break-all max-w-xs px-2 text-center select-all">
-                  {saveFileName.trim()
-                    ? saveFileName.endsWith(".chr")
-                      ? saveFileName
-                      : `${saveFileName}.chr`
-                    : "jadwal_ibadah.chr"}
+                  {sanitizeProjectFileName(saveFileName)}
                 </h4>
                 <p className="text-[9px] font-bold mt-1 bg-[#141417] text-[#f5cc00] border border-[#cca000]/35 px-2.5 py-0.5 rounded-full inline-flex items-center gap-1">
-                  Logo aplikasi disematkan dalam berkas (.chr)
+                  Logo Church Presenter disematkan dalam berkas (.chr)
                 </p>
                 <p className="text-[9px] text-slate-500 font-mono mt-1 tabular-nums">
                   Church Presenter Format &bull; {schedule.length} Items
+                </p>
+                <p className="text-[9px] text-slate-500 mt-2 leading-relaxed max-w-[260px]">
+                  Tip: Install aplikasi ini di Chrome/Edge agar ikon file{" "}
+                  <code className="text-slate-300">.chr</code> di Windows/desktop tampil dengan logo aplikasi.
                 </p>
               </div>
 
@@ -11854,11 +11993,13 @@ export default function OperatorDashboard() {
                     value={saveFileName}
                     onChange={(e) =>
                       setSaveFileName(
-                        e.target.value.replace(/[^a-zA-Z0-9_\-\s]/g, ""),
+                        e.target.value
+                          .replace(/\.chr$/i, "")
+                          .replace(/[^a-zA-Z0-9_\-\s]/g, ""),
                       )
                     }
                     placeholder="nama_file"
-                    className="w-full bg-[#000000] border border-[#27272a] focus:border-[#f5cc00] rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none transition-colors"
+                    className="w-full bg-[#000000] border border-[#27272a] focus:border-[#f5cc00] rounded-lg pl-3 pr-12 py-2 text-xs text-slate-100 focus:outline-none transition-colors"
                   />
                   <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-500 font-black">
                     .chr
@@ -11869,67 +12010,47 @@ export default function OperatorDashboard() {
               <div className="flex gap-3">
                 <button
                   onClick={() => setShowSaveModal(false)}
-                  className="flex-1 py-2.5 bg-[#000000] border border-[#27272a] hover:bg-[#141417] text-slate-300 hover:text-white rounded-lg text-xs font-black uppercase tracking-widest transition-all"
+                  disabled={isSavingProject}
+                  className="flex-1 py-2.5 bg-[#000000] border border-[#27272a] hover:bg-[#141417] text-slate-300 hover:text-white rounded-lg text-xs font-black uppercase tracking-widest transition-all disabled:opacity-50"
                 >
                   Batal
                 </button>
                 <button
+                  disabled={isSavingProject}
                   onClick={async () => {
-                    const finalName = saveFileName.trim()
-                      ? saveFileName.endsWith(".chr")
-                        ? saveFileName
-                        : `${saveFileName}.chr`
-                      : "jadwal_ibadah.chr";
-                    
-                    let base64Logo = logoUrl;
+                    setIsSavingProject(true);
                     try {
-                      const res = await fetch(logoUrl);
-                      if (res.ok) {
-                        const blob = await res.blob();
-                        base64Logo = await new Promise<string>((resolve) => {
-                          const reader = new FileReader();
-                          reader.onloadend = () => resolve(reader.result as string);
-                          reader.readAsDataURL(blob);
-                        });
-                      }
-                    } catch (e) {
-                      console.error("Failed to embed logo as base64", e);
+                      const { blob, fileName } = await buildProjectFileBlob(
+                        schedule,
+                        saveFileName,
+                        logoUrl,
+                      );
+                      triggerBlobDownload(blob, fileName);
+                      setShowSaveModal(false);
+                      showToast(
+                        `Proyek "${fileName}" berhasil disimpan dengan logo aplikasi!`,
+                        "success",
+                      );
+                    } catch (err: any) {
+                      console.error("Gagal menyimpan proyek:", err);
+                      showToast(
+                        "Gagal menyimpan proyek: " + (err?.message || "Kesalahan tidak diketahui"),
+                        "warn",
+                      );
+                    } finally {
+                      setIsSavingProject(false);
                     }
-
-                    const dataStr = JSON.stringify(
-                      {
-                        format: "church-presenter",
-                        version: "7v2.4",
-                        timestamp: new Date().toISOString(),
-                        appLogo: base64Logo,
-                        appLogoUrl: base64Logo,
-                        brand: "Church Presenter",
-                        schedule: schedule,
-                      },
-                      null,
-                      2,
-                    );
-
-                    const blob = new Blob([dataStr], {
-                      type: "application/json",
-                    });
-                    const url = URL.createObjectURL(blob);
-                    const link = document.createElement("a");
-                    link.href = url;
-                    link.download = finalName;
-                    document.body.appendChild(link);
-                    link.click();
-                    document.body.removeChild(link);
-                    URL.revokeObjectURL(url);
-                    setShowSaveModal(false);
-                    showToast(
-                      "Berkas proyek berhasil diunduh dengan logo aplikasi!",
-                      "success",
-                    );
                   }}
-                  className="flex-1 py-2.5 bg-[#f5cc00] hover:bg-[#ffd60a] text-[#000000] rounded-lg text-xs font-black uppercase tracking-widest transition-all"
+                  className="flex-1 py-2.5 bg-[#f5cc00] hover:bg-[#ffd60a] text-[#000000] rounded-lg text-xs font-black uppercase tracking-widest transition-all disabled:opacity-60 flex items-center justify-center gap-2"
                 >
-                  Download File
+                  {isSavingProject ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Menyimpan...
+                    </>
+                  ) : (
+                    "Download File"
+                  )}
                 </button>
               </div>
             </motion.div>
@@ -12033,9 +12154,36 @@ export default function OperatorDashboard() {
               <h3 className="text-lg font-black text-slate-100 uppercase tracking-tight mb-2">
                 Open Project File
               </h3>
-              <p className="text-xs text-slate-400 mb-6 font-medium">
-                Unggah file jadwal <code className="text-[#f5cc00] font-bold">.chr</code>, presentasi <code className="text-[#f5cc00] font-bold">.pptx</code>, atau jadwal EasyWorship <code className="text-[#f5cc00] font-bold">.ewsx</code> Anda.
+              <p className="text-xs text-slate-400 mb-4 font-medium leading-relaxed">
+                Buka file proyek <code className="text-[#f5cc00] font-bold">.chr</code>, presentasi{" "}
+                <code className="text-[#f5cc00] font-bold">.pptx</code>, atau file EasyWorship (
+                <code className="text-[#f5cc00] font-bold">.ewsx</code>,{" "}
+                <code className="text-[#f5cc00] font-bold">.ews</code>,{" "}
+                <code className="text-[#f5cc00] font-bold">.ewp</code>,{" "}
+                <code className="text-[#f5cc00] font-bold">.ewb</code>,{" "}
+                <code className="text-[#f5cc00] font-bold">.song</code>,{" "}
+                <code className="text-[#f5cc00] font-bold">.xml</code>,{" "}
+                <code className="text-[#f5cc00] font-bold">.rtf</code>,{" "}
+                <code className="text-[#f5cc00] font-bold">.db</code>).
               </p>
+
+              <div className="flex items-center justify-center gap-1.5 mb-5 flex-wrap">
+                <span className="px-2 py-0.5 rounded bg-[#141417] border border-[#cca000]/40 text-[9px] font-black text-[#f5cc00] uppercase tracking-wider">
+                  .CHR
+                </span>
+                <span className="px-2 py-0.5 rounded bg-[#141417] border border-orange-500/35 text-[9px] font-black text-orange-300 uppercase tracking-wider">
+                  .PPTX
+                </span>
+                <span className="px-2 py-0.5 rounded bg-[#141417] border border-sky-500/35 text-[9px] font-black text-sky-300 uppercase tracking-wider">
+                  EasyWorship
+                </span>
+              </div>
+
+              {openProjectError && (
+                <div className="mb-4 px-3 py-2 rounded-xl bg-rose-500/10 border border-rose-500/35 text-rose-200 text-[11px] text-left leading-relaxed">
+                  {openProjectError}
+                </div>
+              )}
 
               {/* Upload Drop Zone, decorated with folder indicator and AppLogo! */}
               <div
@@ -12045,17 +12193,7 @@ export default function OperatorDashboard() {
                   if (isUploadingSchedule) return;
                   const files = e.dataTransfer.files;
                   if (files && files.length > 0) {
-                    const file = files[0];
-                    const nameLower = file.name.toLowerCase();
-                    if (
-                      nameLower.endsWith(".chr") ||
-                      nameLower.endsWith(".pptx") ||
-                      nameLower.endsWith(".ewsx")
-                    ) {
-                      handleUploadScheduleFile(file);
-                    } else {
-                      alert("Hanya format file .chr, .pptx, atau .ewsx yang didukung!");
-                    }
+                    handleUploadScheduleFile(files[0]);
                   }
                 }}
                 onClick={() => {
@@ -12063,7 +12201,7 @@ export default function OperatorDashboard() {
                     document.getElementById("chr-file-selector")?.click();
                   }
                 }}
-                className="border border-dashed border-[#27272a] hover:border-[#cca000] p-8 rounded-2xl bg-[#000000] flex flex-col items-center justify-center cursor-pointer transition-all group mb-6 min-h-[220px]"
+                className="border border-dashed border-[#27272a] hover:border-[#cca000] p-8 rounded-2xl bg-[#000000] flex flex-col items-center justify-center cursor-pointer transition-all group mb-5 min-h-[210px]"
               >
                 {isUploadingSchedule ? (
                   <div className="flex flex-col items-center justify-center py-4">
@@ -12071,8 +12209,8 @@ export default function OperatorDashboard() {
                     <h4 className="text-xs font-bold text-slate-200">
                       Sedang Membuka File...
                     </h4>
-                    <p className="text-[10px] text-slate-500 mt-1 max-w-[200px] text-center">
-                      Mohon bersabar
+                    <p className="text-[10px] text-slate-500 mt-1 max-w-[220px] text-center">
+                      Memproses slide, teks, dan media di dalam berkas
                     </p>
                   </div>
                 ) : (
@@ -12082,7 +12220,7 @@ export default function OperatorDashboard() {
                       <div className="absolute inset-0 bg-[#f5cc00]/5 rounded-full filter blur-md p-6 group-hover:bg-[#f5cc00]/10 transition-colors" />
                       <div className="w-14 h-14 bg-[#09090b] rounded-2xl flex items-center justify-center border border-[#27272a] group-hover:border-[#cca000] group-hover:scale-105 transition-all">
                         <AppLogo
-                          className="w-10 h-10 opacity-75 group-hover:opacity-100 transition-opacity"
+                          className="w-10 h-10 opacity-85 group-hover:opacity-100 transition-opacity"
                           bgWhiteSquare={true}
                           showText={false}
                         />
@@ -12095,8 +12233,8 @@ export default function OperatorDashboard() {
                     <h4 className="text-xs font-bold text-slate-200 group-hover:text-[#f5cc00] transition-colors">
                       Pilih atau Taruh File Project
                     </h4>
-                    <p className="text-[10px] text-slate-500 mt-1 leading-normal max-w-[220px] text-center">
-                      Tarik & lepas file .chr, .pptx, atau .ewsx di sini, atau klik untuk memilih dari folder Anda.
+                    <p className="text-[10px] text-slate-500 mt-1 leading-normal max-w-[240px] text-center">
+                      Klik untuk memilih dari komputer/HP Anda, atau tarik &amp; lepas file langsung ke sini.
                     </p>
                   </>
                 )}
@@ -12105,10 +12243,12 @@ export default function OperatorDashboard() {
                 <input
                   id="chr-file-selector"
                   type="file"
-                  accept=".chr,.pptx,.ewsx"
+                  accept={SUPPORTED_PROJECT_ACCEPT}
                   className="hidden"
                   onChange={(e) => {
                     const file = e.target.files?.[0];
+                    // Always reset input so re-selecting the same file works every time
+                    e.target.value = "";
                     if (file) {
                       handleUploadScheduleFile(file);
                     }
@@ -12116,11 +12256,33 @@ export default function OperatorDashboard() {
                 />
               </div>
 
+              {lastLoadedProjectMeta && (
+                <div className="mb-4 px-3 py-2 rounded-xl bg-[#000000] border border-[#27272a] flex items-center gap-2.5 text-left">
+                  <div className="w-8 h-8 rounded-lg bg-white p-0.5 flex items-center justify-center shrink-0 overflow-hidden border border-[#cca000]/40">
+                    <SafeImg
+                      src={lastLoadedProjectMeta.appLogo || logoUrl}
+                      alt="Logo Proyek"
+                      className="w-full h-full object-contain"
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[10px] font-bold text-slate-200 truncate">
+                      Terakhir dibuka: {lastLoadedProjectMeta.projectName || "Proyek"}
+                    </div>
+                    <div className="text-[9px] text-slate-400 font-mono">
+                      Format .{lastLoadedProjectMeta.format.toUpperCase()} &bull;{" "}
+                      {lastLoadedProjectMeta.importedCount} item
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className="flex gap-2 justify-center">
                 <button
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
+                    setOpenProjectError(null);
                     setShowOpenModal(false);
                   }}
                   disabled={isUploadingSchedule}
@@ -13835,16 +13997,19 @@ export default function OperatorDashboard() {
                 <button
                   type="button"
                   onClick={() => {
-                    if (
-                      confirm(
+                    openConfirmDialog({
+                      title: "Keluar Sesi Operator",
+                      message:
                         "Apakah Anda yakin ingin keluar dari kabin penayangan operator?",
-                      )
-                    ) {
-                      setShowAccountModal(false);
-                      publishOperatorStatus(false, false, true);
-                      showToast(`Sesi ${username} telah ditutup.`, "info");
-                      setTimeout(() => navigate("/"), 600);
-                    }
+                      confirmLabel: "Ya, Keluar",
+                      tone: "danger",
+                      onConfirm: () => {
+                        setShowAccountModal(false);
+                        publishOperatorStatus(false, false, true);
+                        showToast(`Sesi ${username} telah ditutup.`, "info");
+                        setTimeout(() => navigate("/"), 600);
+                      },
+                    });
                   }}
                   className="px-4 py-2 bg-rose-500/10 hover:bg-rose-600/85 border border-rose-500/30 text-rose-300 hover:text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all"
                 >
@@ -13872,32 +14037,123 @@ export default function OperatorDashboard() {
         )}
       </AnimatePresence>
 
-      {/* Floating Toast Notifications */}
-      <div
-        id="toast-container"
-        className="fixed bottom-12 right-6 z-[300] flex flex-col gap-2 pointer-events-none"
-      >
-        <AnimatePresence>
-          {toasts.map((toast) => (
+      {/* In-App Confirmation Dialog (replaces browser confirm()) */}
+      <AnimatePresence>
+        {confirmDialog && (
+          <div
+            className="fixed inset-0 z-[350] flex items-center justify-center p-4 bg-black/75 backdrop-blur-md"
+            onClick={() => setConfirmDialog(null)}
+          >
             <motion.div
-              key={toast.id}
-              initial={{ opacity: 0, y: 30, scale: 0.9 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.85, transition: { duration: 0.15 } }}
-              className={`px-4 py-3 rounded-xl shadow-[0_16px_40px_rgba(0,0,0,0.75)] backdrop-blur-md border text-xs font-semibold flex items-center space-x-3 pointer-events-auto max-w-sm ${
-                toast.type === "success"
-                  ? "bg-[#09090b]/95 border-emerald-500/35 text-emerald-300"
-                  : toast.type === "warn"
-                    ? "bg-[#09090b]/95 border-rose-500/35 text-rose-300"
-                    : "bg-[#09090b]/95 border-[#cca000]/50 text-[#f5cc00]"
+              initial={{ scale: 0.94, opacity: 0, y: 8 }}
+              animate={{ scale: 1, opacity: 1, y: 0 }}
+              exit={{ scale: 0.94, opacity: 0, y: 8 }}
+              onClick={(e) => e.stopPropagation()}
+              className={`relative bg-[#09090b] p-6 rounded-2xl shadow-[0_24px_60px_rgba(0,0,0,0.9)] max-w-sm w-full text-center border ${
+                confirmDialog.tone === "danger"
+                  ? "border-rose-500/40"
+                  : confirmDialog.tone === "warn"
+                    ? "border-amber-500/40"
+                    : "border-[#cca000]/45"
               }`}
             >
-              <div
-                className={`w-2 h-2 rounded-full ${toast.type === "success" ? "bg-emerald-400" : toast.type === "warn" ? "bg-rose-400" : "bg-[#f5cc00]"}`}
-              />
-              <span>{toast.text}</span>
+              <div className="flex flex-col items-center mb-4">
+                <div
+                  className={`p-3 rounded-full mb-3 border ${
+                    confirmDialog.tone === "danger"
+                      ? "bg-rose-500/10 text-rose-400 border-rose-500/25"
+                      : confirmDialog.tone === "warn"
+                        ? "bg-amber-500/10 text-amber-300 border-amber-500/25"
+                        : "bg-[#141417] text-[#f5cc00] border-[#cca000]/35"
+                  }`}
+                >
+                  {confirmDialog.tone === "danger" || confirmDialog.tone === "warn" ? (
+                    <AlertTriangle className="w-6 h-6" />
+                  ) : (
+                    <Info className="w-6 h-6" />
+                  )}
+                </div>
+                <h3 className="text-sm font-black text-slate-100 uppercase tracking-tight">
+                  {confirmDialog.title}
+                </h3>
+                <p className="text-xs text-slate-300 mt-2 leading-relaxed">
+                  {confirmDialog.message}
+                </p>
+              </div>
+              <div className="flex gap-2 justify-center mt-5">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDialog(null)}
+                  className="flex-1 px-4 py-2 bg-[#000000] border border-[#27272a] hover:bg-[#141417] text-slate-300 hover:text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer"
+                >
+                  {confirmDialog.cancelLabel || "Batal"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const action = confirmDialog.onConfirm;
+                    setConfirmDialog(null);
+                    action();
+                  }}
+                  className={`flex-1 px-4 py-2 rounded-lg text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer ${
+                    confirmDialog.tone === "danger"
+                      ? "bg-rose-600 hover:bg-rose-500 text-white"
+                      : "bg-[#f5cc00] hover:bg-[#ffd60a] text-[#000000]"
+                  }`}
+                >
+                  {confirmDialog.confirmLabel || "Lanjutkan"}
+                </button>
+              </div>
             </motion.div>
-          ))}
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Floating Toast Notifications (always above modals) */}
+      <div
+        id="toast-container"
+        className="fixed bottom-12 right-6 z-[400] flex flex-col gap-2 pointer-events-none max-w-[calc(100vw-3rem)]"
+      >
+        <AnimatePresence>
+          {toasts.map((toast) => {
+            const isErr = toast.type === "error";
+            const isWarn = toast.type === "warn";
+            const isSuccess = toast.type === "success";
+            return (
+              <motion.div
+                key={toast.id}
+                initial={{ opacity: 0, y: 24, scale: 0.94 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, x: 20, scale: 0.92, transition: { duration: 0.16 } }}
+                className={`px-4 py-3 rounded-xl shadow-[0_18px_45px_rgba(0,0,0,0.85)] backdrop-blur-md border text-xs font-semibold flex items-start gap-2.5 pointer-events-auto max-w-sm ${
+                  isSuccess
+                    ? "bg-[#09090b]/95 border-emerald-500/40 text-emerald-200"
+                    : isErr || isWarn
+                      ? "bg-[#09090b]/95 border-rose-500/45 text-rose-200"
+                      : "bg-[#09090b]/95 border-[#cca000]/50 text-[#f5cc00]"
+                }`}
+              >
+                <span className="mt-0.5 shrink-0">
+                  {isSuccess ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                  ) : isErr || isWarn ? (
+                    <AlertTriangle className="w-4 h-4 text-rose-400" />
+                  ) : (
+                    <Info className="w-4 h-4 text-[#f5cc00]" />
+                  )}
+                </span>
+                <span className="flex-1 leading-relaxed break-words">{toast.text}</span>
+                <button
+                  type="button"
+                  onClick={() => dismissToast(toast.id)}
+                  className="text-slate-500 hover:text-slate-200 transition-colors p-0.5 -mr-1 -mt-0.5 cursor-pointer shrink-0"
+                  aria-label="Tutup notifikasi"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </motion.div>
+            );
+          })}
         </AnimatePresence>
       </div>
 
@@ -14450,8 +14706,9 @@ export default function OperatorDashboard() {
                           const content = contentNode?.value || "";
 
                           if (!content.trim()) {
-                            alert(
+                            showToast(
                               "Mohon tempel beberapa ayat Alkitab dalam format 'Kitab Pasal:Ayat Isi teks'.",
+                              "warn",
                             );
                             return;
                           }
@@ -14478,13 +14735,15 @@ export default function OperatorDashboard() {
                                 "success",
                               );
                             } else {
-                              alert(
+                              showToast(
                                 "Gagal mengunggah alkitab ke server database.",
+                                "error",
                               );
                             }
                           } else {
-                            alert(
-                              "Format tidak cocok. Silakan tempel baris berformat: 'NamaKitab Pasal:Ayat Isi ayat' (Contoh: Kejadian 1:1 Pada mulanya...)",
+                            showToast(
+                              "Format tidak cocok. Tempel baris berformat: 'NamaKitab Pasal:Ayat Isi ayat' (Contoh: Kejadian 1:1 Pada mulanya...)",
+                              "warn",
                             );
                           }
                         }}
@@ -14563,18 +14822,21 @@ export default function OperatorDashboard() {
                                         "success",
                                       );
                                     } else {
-                                      alert(
+                                      showToast(
                                         "Gagal mengunggah alkitab ke server database.",
+                                        "error",
                                       );
                                     }
                                   } else {
-                                    alert(
-                                      "Format berkas JSON Alkitab tidak dikenal atau terstruktur salah. Pastikan minimal berisi nama-nama kitab, pasal, dan rangkaian ayat.",
+                                    showToast(
+                                      "Format berkas JSON Alkitab tidak dikenal atau terstruktur salah. Pastikan berisi nama kitab, pasal, dan rangkaian ayat.",
+                                      "error",
                                     );
                                   }
                                 } catch (err) {
-                                  alert(
+                                  showToast(
                                     "Gagal membaca atau mem-parsing file JSON Alkitab kustom.",
+                                    "error",
                                   );
                                 }
                               };
@@ -15015,8 +15277,9 @@ Haleluya pujilah Dia...`}
                                   `${uniqueImportedSongs.length} Lagu sukses diimpor dari ${files.length} berkas JSON!`,
                                 );
                               } else {
-                                alert(
+                                showToast(
                                   "Berkas JSON harus berupa daftar lagu valid yang memiliki atribut 'title' dan 'verses'.",
+                                  "error",
                                 );
                               }
                             }
@@ -15147,8 +15410,9 @@ Haleluya pujilah Dia...`}
                                   `${uniqueImportedSongs.length} Lagu sukses diekstrak & diimpor dari ${files.length} berkas TXT!`,
                                 );
                               } else {
-                                alert(
+                                showToast(
                                   "Gagal mengekstrak lirik dari berkas teks yang diunggah. Pastikan isi dokumen memiliki format judul dan lirik.",
+                                  "error",
                                 );
                               }
                             }
@@ -15353,18 +15617,21 @@ Haleluya pujilah Dia...`}
               </button>
               <button
                 onClick={() => {
-                  if (
-                    confirm(
+                  openConfirmDialog({
+                    title: "Kosongkan Jadwal",
+                    message:
                       "Apakah Anda yakin ingin mengosongkan seluruh rencana jadwal ibadah ini?",
-                    )
-                  ) {
-                    setSchedule([]);
-                    localStorage.setItem(
-                      "cp_service_schedule",
-                      JSON.stringify([]),
-                    );
-                    showToast("Seluruh rencana jadwal dikosongkan.", "info");
-                  }
+                    confirmLabel: "Ya, Kosongkan",
+                    tone: "danger",
+                    onConfirm: () => {
+                      setSchedule([]);
+                      localStorage.setItem(
+                        "cp_service_schedule",
+                        JSON.stringify([]),
+                      );
+                      showToast("Seluruh rencana jadwal dikosongkan.", "info");
+                    },
+                  });
                 }}
                 className="w-full text-left px-3 py-1.5 hover:bg-rose-500/25 hover:text-rose-200 flex items-center gap-2 text-rose-400 transition-colors border-t border-[#27272a] cursor-pointer"
               >

@@ -2333,7 +2333,7 @@ ${text}
     }
   });
 
-  // Endpoint to parse schedule files (.chr, .pptx, .ewsx)
+  // Endpoint to parse schedule files (.chr, .json, .pptx, EasyWorship .ewsx/.ews/.ewp/.ewb/.song/.xml/.rtf/.db/.mb/.zip)
   app.post("/api/import/schedule-file", upload.single("file"), async (req: any, res) => {
     try {
       const file = req.file;
@@ -2344,19 +2344,45 @@ ${text}
       const originalName = file.originalname;
       const ext = path.extname(originalName).toLowerCase();
       const fileBuffer = fs.readFileSync(file.path);
-      
+
       // Cleanup temp disk file
       try { fs.unlinkSync(file.path); } catch (err) {}
 
       let scheduleItems: any[] = [];
 
-      if (ext === ".chr") {
-        // Simple .chr presentation format (JSON)
+      const decodeXmlEntities = (str: string) =>
+        str
+          .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+          .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+            const c = parseInt(hex, 16);
+            return Number.isFinite(c) ? String.fromCodePoint(c) : "";
+          })
+          .replace(/&#(\d+);/g, (_, dec) => {
+            const c = parseInt(dec, 10);
+            return Number.isFinite(c) ? String.fromCodePoint(c) : "";
+          })
+          .replace(/&amp;/g, "&")
+          .replace(/&lt;/g, "<")
+          .replace(/&gt;/g, ">")
+          .replace(/&quot;/g, '"')
+          .replace(/&apos;/g, "'")
+          .replace(/&nbsp;/g, " ");
+
+      const isZipBuf =
+        fileBuffer.length >= 4 &&
+        fileBuffer[0] === 0x50 &&
+        fileBuffer[1] === 0x4b &&
+        (fileBuffer[2] === 0x03 || fileBuffer[2] === 0x05 || fileBuffer[2] === 0x07);
+
+      if (ext === ".chr" || ext === ".json") {
         try {
-          const content = fileBuffer.toString("utf-8");
-          const parsed = JSON.parse(content);
-          if (parsed && parsed.format === "church-presenter" && Array.isArray(parsed.schedule)) {
+          const content = fileBuffer.toString("utf-8").replace(/^\uFEFF/, "").trim();
+          let parsed: any = JSON.parse(content);
+          if (typeof parsed === "string") parsed = JSON.parse(parsed);
+          if (parsed && Array.isArray(parsed.schedule)) {
             scheduleItems = parsed.schedule;
+          } else if (parsed && Array.isArray(parsed.items)) {
+            scheduleItems = parsed.items;
           } else if (Array.isArray(parsed)) {
             scheduleItems = parsed;
           } else {
@@ -2365,58 +2391,76 @@ ${text}
         } catch (err: any) {
           return res.status(400).json({ error: "Gagal membaca berkas .chr: " + err.message });
         }
-      } 
-      else if (ext === ".pptx") {
-        // Parse PPTX slides using adm-zip
+      } else if (ext === ".pptx") {
         try {
           const zip = new AdmZip(fileBuffer);
           const zipEntries = zip.getEntries();
-          
-          // Filter entries for slides: ppt/slides/slide1.xml, slide2.xml, etc.
-          const slideEntries = zipEntries.filter(entry => 
-            /^ppt\/slides\/slide\d+\.xml$/i.test(entry.entryName)
-          );
-          
+
+          // Respect ppt/presentation.xml slide order when available
+          let slideEntries: any[] = [];
+          const presEntry = zip.getEntry("ppt/presentation.xml");
+          const relsEntry = zip.getEntry("ppt/_rels/presentation.xml.rels");
+          if (presEntry && relsEntry) {
+            const presXml = presEntry.getData().toString("utf-8");
+            const relsXml = relsEntry.getData().toString("utf-8");
+            const relMap = new Map<string, string>();
+            const relMatches: string[] = relsXml.match(/<Relationship\b[^>]*>/gi) || [];
+            relMatches.forEach((tag) => {
+              const idM = tag.match(/\bId="([^"]+)"/i);
+              const tM = tag.match(/\bTarget="([^"]+)"/i);
+              if (idM && tM) relMap.set(idM[1], tM[1]);
+            });
+            const sldMatches: string[] = presXml.match(/<p:sldId\b[^>]*>/gi) || [];
+            sldMatches.forEach((tag) => {
+              const rIdM = tag.match(/\br:id="([^"]+)"/i);
+              const target = rIdM ? relMap.get(rIdM[1]) : undefined;
+              if (target) {
+                const cleanTarget = target.replace(/^\/+/, "");
+                const fullPath = cleanTarget.startsWith("ppt/") ? cleanTarget : `ppt/${cleanTarget}`;
+                const e = zip.getEntry(fullPath);
+                if (e) slideEntries.push(e);
+              }
+            });
+          }
+
+          if (slideEntries.length === 0) {
+            slideEntries = zipEntries
+              .filter((entry) => /^ppt\/slides\/slide\d+\.xml$/i.test(entry.entryName))
+              .sort((a, b) => {
+                const numA = parseInt(a.entryName.match(/\d+/)?.[0] || "0", 10);
+                const numB = parseInt(b.entryName.match(/\d+/)?.[0] || "0", 10);
+                return numA - numB;
+              });
+          }
+
           if (slideEntries.length === 0) {
             throw new Error("Tidak ditemukan slide terbaca dalam PowerPoint ini.");
           }
 
-          // Sort numerically
-          slideEntries.sort((a, b) => {
-            const numA = parseInt(a.entryName.match(/\d+/)?.[0] || "0", 10);
-            const numB = parseInt(b.entryName.match(/\d+/)?.[0] || "0", 10);
-            return numA - numB;
-          });
-
-          const decodeXmlEntities = (str: string) => {
-            return str
-              .replace(/&amp;/g, "&")
-              .replace(/&lt;/g, "<")
-              .replace(/&gt;/g, ">")
-              .replace(/&quot;/g, '"')
-              .replace(/&apos;/g, "'")
-              .replace(/&#39;/g, "'")
-              .replace(/&#x27;/g, "'")
-              .replace(/&nbsp;/g, " ");
-          };
-
           const verses: string[] = [];
-          slideEntries.forEach((entry) => {
+          const verseLabels: string[] = [];
+          slideEntries.forEach((entry, idx) => {
             const xmlContent = entry.getData().toString("utf-8");
-            const matches = xmlContent.match(/<a:t>([\s\S]*?)<\/a:t>/g) || [];
-            const slideText = matches
-              .map(m => m.replace(/<a:t>|<\/a:t>/g, "").trim())
-              .filter(Boolean)
-              .map(decodeXmlEntities)
-              .join(" ");
-
+            const pBlocks = xmlContent.match(/<a:p(?:\s[^>]*)?>[\s\S]*?<\/a:p>/gi) || [];
+            const lines: string[] = [];
+            pBlocks.forEach((pXml) => {
+              const tMatches = pXml.match(/<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>/gi) || [];
+              const line = tMatches
+                .map((m) => decodeXmlEntities(m.replace(/<[^>]+>/g, "")))
+                .join("")
+                .trim();
+              if (line) lines.push(line);
+            });
+            const slideText = lines.join("\n").trim();
             if (slideText) {
               verses.push(slideText);
+              verseLabels.push(`Slide ${idx + 1}`);
             }
           });
 
           if (verses.length === 0) {
-            verses.push("Empty Slide Content (No text frame detected)");
+            verses.push("(Slide PowerPoint tanpa teks terbaca)");
+            verseLabels.push("Slide 1");
           }
 
           const baseTitle = path.basename(originalName, ext);
@@ -2424,57 +2468,43 @@ ${text}
             id: `pptx-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
             title: baseTitle,
             type: "slide",
-            verses: verses,
-            verseLabels: verses.map((_, i) => `Slide ${i + 1}`)
+            verses,
+            verseLabels,
           });
         } catch (err: any) {
           return res.status(400).json({ error: "Gagal memproses PowerPoint (.pptx): " + err.message });
         }
-      } 
-      else if (ext === ".ewsx" || ext === ".zip") {
-        // Parse EasyWorship schedule zip .ewsx
+      } else if (
+        ext === ".ewsx" ||
+        ext === ".ewb" ||
+        ext === ".zip" ||
+        ((ext === ".ews" || ext === ".ewp" || ext === ".song") && isZipBuf)
+      ) {
         try {
           const zip = new AdmZip(fileBuffer);
           const zipEntries = zip.getEntries();
-          
           let parsedDone = false;
 
-          const decodeXmlEntities = (str: string) => {
-            return str
-              .replace(/&amp;/g, "&")
-              .replace(/&lt;/g, "<")
-              .replace(/&gt;/g, ">")
-              .replace(/&quot;/g, '"')
-              .replace(/&apos;/g, "'")
-              .replace(/&#39;/g, "'")
-              .replace(/&#x27;/g, "'")
-              .replace(/&nbsp;/g, " ");
-          };
-
-          // 1. Look for Schedule.json or schedule.json first (modern EW formats)
-          const scheduleJsonEntry = zipEntries.find(entry => 
+          const scheduleJsonEntry = zipEntries.find((entry) =>
             /schedule\.json$/i.test(entry.entryName)
           );
-
           if (scheduleJsonEntry) {
             try {
               const textContent = scheduleJsonEntry.getData().toString("utf-8");
               const parsed = JSON.parse(textContent.replace(/^\uFEFF/, ""));
-              
-              const list = Array.isArray(parsed) ? parsed : (parsed.items || parsed.ScheduleItems || []);
-              if (Array.isArray(list)) {
+              const list = Array.isArray(parsed) ? parsed : parsed.items || parsed.ScheduleItems || [];
+              if (Array.isArray(list) && list.length > 0) {
                 list.forEach((item: any, idx: number) => {
                   const title = item.title || item.Title || item.name || item.Name || `EW Slide ${idx + 1}`;
                   const rawWords = item.words || item.Words || item.lyrics || item.Lyrics || item.text || item.Text || "";
                   const plainLyrics = rawWords.startsWith("{\\rtf") ? cleanEWRtf(rawWords) : rawWords;
                   const { verses, verseLabels } = parseEWSongVerses(plainLyrics || " ");
-
                   scheduleItems.push({
                     id: `ew-json-item-${idx}-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`,
-                    title: title,
+                    title,
                     type: "song",
-                    verses: verses,
-                    verseLabels: verseLabels
+                    verses,
+                    verseLabels,
                   });
                 });
                 parsedDone = true;
@@ -2484,50 +2514,117 @@ ${text}
             }
           }
 
-          // 2. Check XML entries (especially Schedule.xml inside the .ewsx / .zip)
           if (!parsedDone) {
-            // Get all xml files inside zip
-            const xmlEntries = zipEntries.filter(entry => 
-              entry.entryName.toLowerCase().endsWith(".xml")
-            );
-
-            // Sort so schedule.xml or Schedule.xml comes first
-            xmlEntries.sort((a, b) => {
-              const nameA = a.entryName.toLowerCase();
-              const nameB = b.entryName.toLowerCase();
-              if (nameA.endsWith("schedule.xml") && !nameB.endsWith("schedule.xml")) return -1;
-              if (!nameA.endsWith("schedule.xml") && nameB.endsWith("schedule.xml")) return 1;
-              return 0;
-            });
+            const xmlEntries = zipEntries
+              .filter((entry) => /\.(xml|song)$/i.test(entry.entryName))
+              .sort((a, b) => {
+                const nameA = a.entryName.toLowerCase();
+                const nameB = b.entryName.toLowerCase();
+                if (nameA.endsWith("schedule.xml") && !nameB.endsWith("schedule.xml")) return -1;
+                if (!nameA.endsWith("schedule.xml") && nameB.endsWith("schedule.xml")) return 1;
+                return 0;
+              });
 
             for (const entry of xmlEntries) {
               if (entry.isDirectory) continue;
-              const textContent = entry.getData().toString("utf-8");
-              const cleanContent = textContent.replace(/^\uFEFF/, "").trim();
-
+              const cleanContent = entry.getData().toString("utf-8").replace(/^\uFEFF/, "").trim();
               if (cleanContent.startsWith("<")) {
                 const results = parseEWXmlSchedule(cleanContent, decodeXmlEntities);
                 if (results && results.length > 0) {
                   scheduleItems.push(...results);
                   parsedDone = true;
-                  // If we processed schedule.xml specifically, we might be totally done.
-                  if (entry.entryName.toLowerCase().endsWith("schedule.xml")) {
-                    break;
-                  }
+                  if (entry.entryName.toLowerCase().endsWith("schedule.xml")) break;
                 }
               }
             }
           }
 
+          if (!parsedDone) {
+            const rtfEntries = zipEntries.filter((entry) => /\.(rtf|txt)$/i.test(entry.entryName) && !entry.isDirectory);
+            rtfEntries.forEach((entry, idx) => {
+              const raw = entry.getData().toString("utf-8");
+              const plain = entry.entryName.toLowerCase().endsWith(".rtf") || raw.trimStart().startsWith("{\\rtf")
+                ? cleanEWRtf(raw)
+                : raw.trim();
+              if (plain) {
+                const { verses, verseLabels } = parseEWSongVerses(plain);
+                scheduleItems.push({
+                  id: `ew-entry-${idx}-${Date.now()}`,
+                  title: path.basename(entry.entryName, path.extname(entry.entryName)),
+                  artist: "EasyWorship",
+                  type: "song",
+                  verses,
+                  verseLabels,
+                });
+              }
+            });
+          }
+
           if (scheduleItems.length === 0) {
-            throw new Error("Format jadwal .ewsx tidak dikenali atau rincian item jadwal kosong.");
+            for (const entry of zipEntries) {
+              if (entry.isDirectory) continue;
+              const carved = carveEWSongs(entry.getData());
+              if (carved.length > 0) {
+                scheduleItems.push(...carved.map((s) => ({ ...s, type: "song" })));
+              }
+            }
+          }
+
+          if (scheduleItems.length === 0) {
+            throw new Error("Format jadwal EasyWorship tidak dikenali atau rincian item kosong.");
           }
         } catch (err: any) {
-          return res.status(400).json({ error: "Gagal memproses EasyWorship (.ewsx): " + err.message });
+          return res.status(400).json({ error: "Gagal memproses EasyWorship: " + err.message });
         }
-      } 
-      else {
-        return res.status(400).json({ error: "Ekstensi file tidak didukung. Unggah .chr, .pptx, atau .ewsx." });
+      } else if (ext === ".xml" || ext === ".song") {
+        const xmlText = fileBuffer.toString("utf-8").replace(/^\uFEFF/, "").trim();
+        const results = parseEWXmlSchedule(xmlText, decodeXmlEntities);
+        if (results.length === 0) {
+          const songs = parseRawXMLSongs(xmlText);
+          scheduleItems.push(...songs.map((s) => ({ ...s, type: "song" })));
+        } else {
+          scheduleItems.push(...results);
+        }
+        if (scheduleItems.length === 0) {
+          return res.status(400).json({ error: "Tidak ditemukan item lagu/jadwal dalam file XML." });
+        }
+      } else if (ext === ".rtf") {
+        const plain = cleanEWRtf(fileBuffer.toString("utf-8"));
+        const { verses, verseLabels } = parseEWSongVerses(plain);
+        scheduleItems.push({
+          id: `ew-rtf-${Date.now()}`,
+          title: path.basename(originalName, ext),
+          artist: "EasyWorship",
+          type: "song",
+          verses,
+          verseLabels,
+        });
+      } else if (ext === ".ews" || ext === ".ewp" || ext === ".ewsx" || ext === ".mb" || ext === ".db" || ext === ".ewdb") {
+        const carved = carveEWSongs(fileBuffer);
+        if (carved.length > 0) {
+          scheduleItems.push(...carved.map((s) => ({ ...s, type: "song" })));
+        } else {
+          return res.status(400).json({
+            error: `Tidak dapat mengekstrak item dari file EasyWorship (${ext}).`,
+          });
+        }
+      } else if (ext === ".txt") {
+        const txt = fileBuffer.toString("utf-8").replace(/^\uFEFF/, "").trim();
+        if (!txt) {
+          return res.status(400).json({ error: "File teks kosong." });
+        }
+        const { verses, verseLabels } = parseEWSongVerses(txt);
+        scheduleItems.push({
+          id: `txt-${Date.now()}`,
+          title: path.basename(originalName, ext),
+          type: "song",
+          verses,
+          verseLabels,
+        });
+      } else {
+        return res.status(400).json({
+          error: "Ekstensi file tidak didukung. Unggah .chr, .pptx, atau file EasyWorship (.ewsx, .ews, .ewp, .ewb, .song, .xml, .rtf, .db, .mb).",
+        });
       }
 
       console.log(`Successfully parsed schedule file: ${originalName} with ${scheduleItems.length} items.`);
