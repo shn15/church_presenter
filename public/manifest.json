@@ -45,20 +45,6 @@
         }
       ],
       "launch_type": "single-client"
-    },
-    {
-      "action": "/operator",
-      "accept": {
-        "application/x-easyworship-schedule": [".ewsx", ".ews", ".ewp"]
-      },
-      "icons": [
-        {
-          "src": "/icon-192.png",
-          "sizes": "192x192",
-          "type": "image/png"
-        }
-      ],
-      "launch_type": "single-client"
     }
   ]
 }
