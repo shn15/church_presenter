@@ -298,6 +298,7 @@ export function ensureSongTitleAndVerseSlides<T extends Song | ScheduleItem>(ite
   if (
     item.id?.startsWith("bible-") ||
     item.id?.startsWith("presentation-") ||
+    item.id?.startsWith("pptx-") ||
     itemType === "bible" ||
     itemType === "slide" ||
     itemType === "presentation" ||
@@ -341,8 +342,9 @@ export function ensureSongTitleAndVerseSlides<T extends Song | ScheduleItem>(ite
     const lbl = nextLabels[i];
     const txt = String(nextVerses[i] || "").trim();
 
-    // Explicit split continuation slide keeps empty label and no new verse prefix
-    if (lbl === "" && rawLabels.length > 0) {
+    // Explicit split continuation slide keeps its split label and no new verse prefix
+    const isSplitPartLabel = /\(\d+\/\d+\)\s*$/.test(String(lbl || ""));
+    if ((lbl === "" && rawLabels.length > 0) || isSplitPartLabel) {
       continue;
     }
 

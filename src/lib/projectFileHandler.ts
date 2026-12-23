@@ -1,6 +1,7 @@
 import JSZip from "jszip";
-import type { ScheduleItem } from "../types";
+import type { ScheduleItem, SlideStyleOverride } from "../types";
 import { saveMedia } from "./indexedDbMedia";
+import { inferMediaMime, isVideoExtension } from "./backgroundFolder";
 
 export const SUPPORTED_PROJECT_EXTENSIONS = [
   ".chr",
@@ -628,49 +629,6 @@ function getLocalName(node: Element): string {
   return (node.localName || node.nodeName.split(":").pop() || "").toLowerCase();
 }
 
-function extractPptxSlideText(xmlDoc: Document): string {
-  // Collect paragraphs <a:p> preserving line breaks and table cells cleanly
-  const paragraphs: string[] = [];
-  const allElements = Array.from(xmlDoc.getElementsByTagName("*"));
-
-  for (const el of allElements) {
-    if (getLocalName(el) !== "p") continue;
-    // Skip nested paragraphs inside another paragraph (shouldn't happen in OOXML)
-    let line = "";
-    const walk = (node: Node) => {
-      if (node.nodeType !== 1) return;
-      const elem = node as Element;
-      const lname = getLocalName(elem);
-      if (lname === "t") {
-        line += elem.textContent || "";
-        return;
-      }
-      if (lname === "br") {
-        line += "\n";
-        return;
-      }
-      if (lname === "tab") {
-        line += " ";
-        return;
-      }
-      for (const child of Array.from(elem.childNodes)) {
-        walk(child);
-      }
-    };
-    walk(el);
-    const trimmed = line
-      .split("\n")
-      .map((s) => s.replace(/\s+/g, " ").trim())
-      .filter(Boolean)
-      .join("\n");
-    if (trimmed) {
-      paragraphs.push(trimmed);
-    }
-  }
-
-  return paragraphs.join("\n").trim();
-}
-
 function inferImageMimeFromPath(path: string): string {
   const lower = path.toLowerCase();
   if (lower.endsWith(".png")) return "image/png";
@@ -678,7 +636,16 @@ function inferImageMimeFromPath(path: string): string {
   if (lower.endsWith(".webp")) return "image/webp";
   if (lower.endsWith(".bmp")) return "image/bmp";
   if (lower.endsWith(".svg")) return "image/svg+xml";
+  if (lower.endsWith(".avif")) return "image/avif";
   return "image/jpeg";
+}
+
+function isSupportedSlideImage(path: string): boolean {
+  return /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i.test(path.split(/[?#]/)[0]);
+}
+
+function isSupportedSlideVideo(path: string): boolean {
+  return isVideoExtension(path) && /\.(mp4|webm|ogg|ogv|mov|m4v|mkv|avi)$/i.test(path.split(/[?#]/)[0]);
 }
 
 function extractRelationships(relsXml: string): Map<string, { type: string; target: string }> {
@@ -702,168 +669,969 @@ function extractRelationships(relsXml: string): Map<string, { type: string; targ
   return map;
 }
 
-async function parsePptxZip(zip: JSZip, fileName: string): Promise<ParsedProjectResult> {
-  const parser = new DOMParser();
-  const baseTitle = stripExtension(fileName);
+function findDirectChild(parent: Element | null | undefined, localName: string): Element | null {
+  if (!parent) return null;
+  const target = localName.toLowerCase();
+  for (const child of Array.from(parent.children)) {
+    if (getLocalName(child) === target) return child;
+  }
+  return null;
+}
 
-  // 1. Determine true slide order from ppt/presentation.xml + ppt/_rels/presentation.xml.rels
-  let orderedSlidePaths: string[] = [];
-  const presFile = zip.file("ppt/presentation.xml");
-  const presRelsFile = zip.file("ppt/_rels/presentation.xml.rels");
+function findFirstDescendant(parent: Element | null | undefined, localName: string): Element | null {
+  if (!parent) return null;
+  const target = localName.toLowerCase();
+  const els = Array.from(parent.getElementsByTagName("*"));
+  for (const el of els) {
+    if (getLocalName(el) === target) return el;
+  }
+  return null;
+}
 
-  if (presFile && presRelsFile) {
-    try {
-      const presXml = await presFile.async("string");
-      const relsXml = await presRelsFile.async("string");
-      const relsMap = extractRelationships(relsXml);
-      const presDoc = parser.parseFromString(presXml, "application/xml");
-      const sldIds = Array.from(presDoc.getElementsByTagName("*")).filter(
-        (el) => getLocalName(el) === "sldid"
-      );
-      for (const sld of sldIds) {
-        const rId =
-          sld.getAttribute("r:id") ||
-          sld.getAttributeNS(
-            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
-            "id"
-          ) ||
-          "";
-        const rel = relsMap.get(rId);
-        if (rel?.target) {
-          const path = resolvePptxTarget("ppt", rel.target);
-          if (zip.file(path)) {
-            orderedSlidePaths.push(path);
+function getRelEmbedId(el: Element | null | undefined): string {
+  if (!el) return "";
+  return (
+    el.getAttribute("r:embed") ||
+    el.getAttribute("r:link") ||
+    el.getAttribute("r:id") ||
+    el.getAttributeNS(
+      "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+      "embed"
+    ) ||
+    el.getAttributeNS(
+      "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+      "id"
+    ) ||
+    ""
+  );
+}
+
+const PRESET_COLOR_MAP: Record<string, string> = {
+  black: "#000000", white: "#ffffff", red: "#ff0000", green: "#008000",
+  blue: "#0000ff", yellow: "#ffff00", cyan: "#00ffff", magenta: "#ff00ff",
+  gray: "#808080", grey: "#808080", darkgray: "#a9a9a9", darkgrey: "#a9a9a9",
+  lightgray: "#d3d3d3", lightgrey: "#d3d3d3", silver: "#c0c0c0",
+  navy: "#000080", darkblue: "#00008b", royalblue: "#4169e1",
+  teal: "#008080", maroon: "#800000", purple: "#800080", orange: "#ffa500",
+  gold: "#ffd700", brown: "#a52a2a", pink: "#ffc0cb", beige: "#f5f5dc",
+};
+
+function clampByte(n: number): number {
+  return Math.max(0, Math.min(255, Math.round(n)));
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+  return (
+    "#" +
+    [clampByte(r), clampByte(g), clampByte(b)]
+      .map((v) => v.toString(16).padStart(2, "0"))
+      .join("")
+  );
+}
+
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) / 2;
+  if (max === min) return [0, 0, l];
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h = 0;
+  if (max === rn) h = (gn - bn) / d + (gn < bn ? 6 : 0);
+  else if (max === gn) h = (bn - rn) / d + 2;
+  else h = (rn - gn) / d + 4;
+  return [h / 6, s, l];
+}
+
+function hslToRgb(h: number, s: number, l: number): [number, number, number] {
+  if (s === 0) {
+    const v = clampByte(l * 255);
+    return [v, v, v];
+  }
+  const hue2rgb = (p: number, q: number, t: number) => {
+    let tt = t;
+    if (tt < 0) tt += 1;
+    if (tt > 1) tt -= 1;
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+    if (tt < 1 / 2) return q;
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+    return p;
+  };
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  return [
+    clampByte(hue2rgb(p, q, h + 1 / 3) * 255),
+    clampByte(hue2rgb(p, q, h) * 255),
+    clampByte(hue2rgb(p, q, h - 1 / 3) * 255),
+  ];
+}
+
+interface PptxThemeData {
+  scheme: Record<string, string>;
+  bgFillStyles: Element[];
+  fillStyles: Element[];
+}
+
+function parsePptxColorNode(
+  node: Element | null | undefined,
+  theme?: PptxThemeData,
+  clrMap?: Record<string, string>
+): string | null {
+  if (!node) return null;
+  let hex: string | null = null;
+  let colorEl: Element | null = null;
+
+  for (const child of Array.from(node.children)) {
+    const ln = getLocalName(child);
+    if (ln === "srgbclr") {
+      const val = (child.getAttribute("val") || "").replace(/[^0-9a-fA-F]/g, "");
+      if (val.length === 6) {
+        hex = `#${val.toLowerCase()}`;
+        colorEl = child;
+        break;
+      }
+    } else if (ln === "schemeclr") {
+      let key = (child.getAttribute("val") || "").toLowerCase();
+      if (clrMap && clrMap[key]) key = clrMap[key].toLowerCase();
+      if (key === "bg1") key = clrMap?.bg1 || "lt1";
+      else if (key === "bg2") key = clrMap?.bg2 || "lt2";
+      else if (key === "tx1") key = clrMap?.tx1 || "dk1";
+      else if (key === "tx2") key = clrMap?.tx2 || "dk2";
+      if (theme?.scheme[key]) {
+        hex = theme.scheme[key];
+        colorEl = child;
+        break;
+      }
+    } else if (ln === "prstclr") {
+      const val = (child.getAttribute("val") || "").toLowerCase();
+      if (PRESET_COLOR_MAP[val]) {
+        hex = PRESET_COLOR_MAP[val];
+        colorEl = child;
+        break;
+      }
+    } else if (ln === "sysclr") {
+      const lastClr = (child.getAttribute("lastClr") || "").replace(/[^0-9a-fA-F]/g, "");
+      if (lastClr.length === 6) {
+        hex = `#${lastClr.toLowerCase()}`;
+        colorEl = child;
+        break;
+      }
+    }
+  }
+
+  if (!hex || !colorEl) return hex;
+
+  let r = parseInt(hex.slice(1, 3), 16);
+  let g = parseInt(hex.slice(3, 5), 16);
+  let b = parseInt(hex.slice(5, 7), 16);
+
+  // Apply OOXML color modifiers (lumMod, lumOff, tint, shade)
+  const lumModEl = findDirectChild(colorEl, "lummod");
+  const lumOffEl = findDirectChild(colorEl, "lumoff");
+  const tintEl = findDirectChild(colorEl, "tint");
+  const shadeEl = findDirectChild(colorEl, "shade");
+
+  if (lumModEl || lumOffEl) {
+    let [h, s, l] = rgbToHsl(r, g, b);
+    if (lumModEl) {
+      const mod = parseInt(lumModEl.getAttribute("val") || "100000", 10) / 100000;
+      l = Math.max(0, Math.min(1, l * mod));
+    }
+    if (lumOffEl) {
+      const off = parseInt(lumOffEl.getAttribute("val") || "0", 10) / 100000;
+      l = Math.max(0, Math.min(1, l + off));
+    }
+    [r, g, b] = hslToRgb(h, s, l);
+  }
+  if (tintEl) {
+    const f = parseInt(tintEl.getAttribute("val") || "100000", 10) / 100000;
+    r = r + (255 - r) * (1 - f);
+    g = g + (255 - g) * (1 - f);
+    b = b + (255 - b) * (1 - f);
+  }
+  if (shadeEl) {
+    const f = parseInt(shadeEl.getAttribute("val") || "100000", 10) / 100000;
+    r = r * f;
+    g = g * f;
+    b = b * f;
+  }
+
+  return rgbToHex(r, g, b);
+}
+
+function getColorBrightness(hex?: string | null): number {
+  if (!hex || !hex.startsWith("#") || hex.length < 7) return 0;
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return (r * 299 + g * 587 + b * 114) / 1000;
+}
+
+function parsePptxTheme(themeXml: string): PptxThemeData {
+  const scheme: Record<string, string> = {
+    dk1: "#000000",
+    lt1: "#ffffff",
+    dk2: "#1f2937",
+    lt2: "#f3f4f6",
+  };
+  const bgFillStyles: Element[] = [];
+  const fillStyles: Element[] = [];
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(themeXml, "application/xml");
+    const clrScheme = findFirstDescendant(doc.documentElement, "clrscheme");
+    if (clrScheme) {
+      for (const child of Array.from(clrScheme.children)) {
+        const key = getLocalName(child);
+        const col = parsePptxColorNode(child);
+        if (col) scheme[key] = col;
+      }
+    }
+    const bgFillLst = findFirstDescendant(doc.documentElement, "bgfillstylelst");
+    if (bgFillLst) {
+      bgFillStyles.push(...Array.from(bgFillLst.children));
+    }
+    const fillLst = findFirstDescendant(doc.documentElement, "fillstylelst");
+    if (fillLst) {
+      fillStyles.push(...Array.from(fillLst.children));
+    }
+  } catch {}
+  return { scheme, bgFillStyles, fillStyles };
+}
+
+function parseColorMap(doc: Document): Record<string, string> {
+  const map: Record<string, string> = {
+    bg1: "lt1",
+    tx1: "dk1",
+    bg2: "lt2",
+    tx2: "dk2",
+    accent1: "accent1",
+    accent2: "accent2",
+    accent3: "accent3",
+    accent4: "accent4",
+    accent5: "accent5",
+    accent6: "accent6",
+    hlink: "hlink",
+    folHlink: "folhlink",
+  };
+  const clrMapEl = findFirstDescendant(doc.documentElement, "clrmap");
+  if (clrMapEl) {
+    for (const attr of Array.from(clrMapEl.attributes)) {
+      map[attr.name.toLowerCase()] = attr.value.toLowerCase();
+    }
+  }
+  return map;
+}
+
+function parseGradFillToCss(
+  gradFillEl: Element,
+  theme?: PptxThemeData,
+  clrMap?: Record<string, string>
+): string | null {
+  const gsLst = findFirstDescendant(gradFillEl, "gslst");
+  if (!gsLst) return null;
+  const stops: { pos: number; color: string }[] = [];
+  for (const gs of Array.from(gsLst.children)) {
+    if (getLocalName(gs) !== "gs") continue;
+    const posRaw = parseInt(gs.getAttribute("pos") || "0", 10);
+    const pos = Math.max(0, Math.min(100, Math.round(posRaw / 1000)));
+    const color = parsePptxColorNode(gs, theme, clrMap);
+    if (color) stops.push({ pos, color });
+  }
+  if (stops.length === 0) return null;
+  if (stops.length === 1) return stops[0].color;
+  stops.sort((a, b) => a.pos - b.pos);
+  const stopStr = stops.map((s) => `${s.color} ${s.pos}%`).join(", ");
+
+  const pathEl = findDirectChild(gradFillEl, "path");
+  if (pathEl) {
+    return `radial-gradient(circle at center, ${stopStr})`;
+  }
+  const linEl = findDirectChild(gradFillEl, "lin");
+  let cssAngle = 180;
+  if (linEl) {
+    const angRaw = parseInt(linEl.getAttribute("ang") || "0", 10);
+    // OOXML angle: 60000ths of a degree clockwise from left-to-right (0deg = left->right = CSS 90deg)
+    const ooxmlDeg = angRaw / 60000;
+    cssAngle = ((ooxmlDeg + 90) % 360 + 360) % 360;
+  }
+  return `linear-gradient(${Math.round(cssAngle)}deg, ${stopStr})`;
+}
+
+interface ExtractedSlideBg {
+  value: string;
+  isMedia: boolean;
+  isVideo: boolean;
+  fit: "cover" | "contain";
+}
+
+function getSlideDimensions(presDoc: Document | null): { w: number; h: number } {
+  const defaultDims = { w: 12192000, h: 6858000 }; // standard 16:9 EMU
+  if (!presDoc) return defaultDims;
+  const sldSz = findFirstDescendant(presDoc.documentElement, "sldsz");
+  if (!sldSz) return defaultDims;
+  const cx = parseInt(sldSz.getAttribute("cx") || "0", 10);
+  const cy = parseInt(sldSz.getAttribute("cy") || "0", 10);
+  if (cx > 0 && cy > 0) return { w: cx, h: cy };
+  return defaultDims;
+}
+
+function extractPictureRect(picEl: Element): { x: number; y: number; cx: number; cy: number } {
+  const spPr = findDirectChild(picEl, "sppr");
+  const xfrm = findFirstDescendant(spPr, "xfrm");
+  const off = findDirectChild(xfrm, "off");
+  const ext = findDirectChild(xfrm, "ext");
+  return {
+    x: parseInt(off?.getAttribute("x") || "0", 10) || 0,
+    y: parseInt(off?.getAttribute("y") || "0", 10) || 0,
+    cx: parseInt(ext?.getAttribute("cx") || "0", 10) || 0,
+    cy: parseInt(ext?.getAttribute("cy") || "0", 10) || 0,
+  };
+}
+
+function extractPptxSlideTextAndStyle(xmlDoc: Document, theme?: PptxThemeData, clrMap?: Record<string, string>): {
+  text: string;
+  textColor?: string;
+  textAlign?: "left" | "center" | "right";
+  textBold?: boolean;
+  textItalic?: boolean;
+} {
+  const paragraphs: string[] = [];
+  let alignCounts = { left: 0, center: 0, right: 0 };
+  let boldCount = 0;
+  let italicCount = 0;
+  let totalRuns = 0;
+  const colorCounts = new Map<string, number>();
+
+  const allElements = Array.from(xmlDoc.getElementsByTagName("*"));
+  for (const el of allElements) {
+    if (getLocalName(el) !== "p") continue;
+    const pPr = findDirectChild(el, "ppr");
+    const algn = (pPr?.getAttribute("algn") || "").toLowerCase();
+    if (algn === "ctr") alignCounts.center++;
+    else if (algn === "r") alignCounts.right++;
+    else if (algn === "l") alignCounts.left++;
+
+    let line = "";
+    const walk = (node: Node) => {
+      if (node.nodeType !== 1) return;
+      const elem = node as Element;
+      const lname = getLocalName(elem);
+      if (lname === "r") {
+        const rPr = findDirectChild(elem, "rpr");
+        if (rPr) {
+          totalRuns++;
+          if (rPr.getAttribute("b") === "1" || rPr.getAttribute("b") === "true") boldCount++;
+          if (rPr.getAttribute("i") === "1" || rPr.getAttribute("i") === "true") italicCount++;
+          const sf = findDirectChild(rPr, "solidfill");
+          if (sf) {
+            const c = parsePptxColorNode(sf, theme, clrMap);
+            if (c) colorCounts.set(c, (colorCounts.get(c) || 0) + 1);
           }
         }
       }
-    } catch {}
+      if (lname === "t") {
+        line += elem.textContent || "";
+        return;
+      }
+      if (lname === "br") {
+        line += "\n";
+        return;
+      }
+      if (lname === "tab") {
+        line += " ";
+        return;
+      }
+      for (const child of Array.from(elem.childNodes)) {
+        walk(child);
+      }
+    };
+    walk(el);
+
+    const trimmed = line
+      .split("\n")
+      .map((s) => s.replace(/\s+/g, " ").trim())
+      .filter(Boolean)
+      .join("\n");
+    if (trimmed) {
+      paragraphs.push(trimmed);
+    }
   }
 
-  // Fallback: natural sort ppt/slides/slide*.xml
-  if (orderedSlidePaths.length === 0) {
-    orderedSlidePaths = Object.keys(zip.files)
-      .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name) && !zip.files[name].dir)
-      .sort((a, b) => {
-        const numA = parseInt(a.match(/slide(\d+)\.xml/i)?.[1] || "0", 10);
-        const numB = parseInt(b.match(/slide(\d+)\.xml/i)?.[1] || "0", 10);
-        return numA - numB;
+  let dominantColor: string | undefined;
+  let maxColorCount = 0;
+  for (const [c, cnt] of colorCounts.entries()) {
+    if (cnt > maxColorCount) {
+      maxColorCount = cnt;
+      dominantColor = c;
+    }
+  }
+
+  let textAlign: "left" | "center" | "right" | undefined;
+  if (alignCounts.center > alignCounts.left && alignCounts.center >= alignCounts.right && alignCounts.center > 0) {
+    textAlign = "center";
+  } else if (alignCounts.right > alignCounts.left && alignCounts.right > alignCounts.center && alignCounts.right > 0) {
+    textAlign = "right";
+  } else if (alignCounts.left > 0) {
+    textAlign = "left";
+  }
+
+  return {
+    text: paragraphs.join("\n").trim(),
+    textColor: dominantColor,
+    textAlign,
+    textBold: totalRuns > 0 && boldCount / totalRuns >= 0.5 ? true : undefined,
+    textItalic: totalRuns > 0 && italicCount / totalRuns >= 0.5 ? true : undefined,
+  };
+}
+
+function getRelsPathForPart(partPath: string): string {
+  const idx = partPath.lastIndexOf("/");
+  if (idx === -1) return `_rels/${partPath}.rels`;
+  const dir = partPath.slice(0, idx);
+  const file = partPath.slice(idx + 1);
+  return `${dir}/_rels/${file}.rels`;
+}
+
+function getDirOfPart(partPath: string): string {
+  const idx = partPath.lastIndexOf("/");
+  return idx === -1 ? "" : partPath.slice(0, idx);
+}
+
+async function parsePptxZip(zip: JSZip, fileName: string): Promise<ParsedProjectResult> {
+  const parser = new DOMParser();
+  const baseTitle = stripExtension(fileName);
+  const batchId = Date.now().toString(36);
+  const savedMediaCache = new Map<string, { url: string; isVideo: boolean }>();
+  let mediaSavedCount = 0;
+
+  const persistZipMedia = async (zipPath: string, forceVideo = false): Promise<{ url: string; isVideo: boolean } | null> => {
+    const cleanPath = zipPath.replace(/^\/+/, "");
+    if (savedMediaCache.has(cleanPath)) return savedMediaCache.get(cleanPath)!;
+    const fileEntry = zip.file(cleanPath);
+    if (!fileEntry) return null;
+    const isVid = forceVideo || isSupportedSlideVideo(cleanPath);
+    if (!isVid && !isSupportedSlideImage(cleanPath)) return null;
+    try {
+      const data = await fileEntry.async("uint8array");
+      if (!data || data.byteLength === 0) return null;
+      const mime = isVid ? inferMediaMime(cleanPath, "video") : inferImageMimeFromPath(cleanPath);
+      const rawName = cleanPath.split("/").pop() || (isVid ? "video.mp4" : "image.png");
+      const safeName = `pptx_${batchId}_${rawName.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+      const localUrl = `/local-media/${safeName}`;
+      const blob = new Blob([data.buffer as ArrayBuffer], { type: mime });
+      await saveMedia(localUrl, blob, safeName, mime, {
+        mediaKind: isVid ? "video" : "image",
       });
+      const result = { url: localUrl, isVideo: isVid };
+      savedMediaCache.set(cleanPath, result);
+      mediaSavedCount++;
+      return result;
+    } catch {
+      return null;
+    }
+  };
+
+  // Cache parsed XML parts and rels so layouts/masters/themes are read only once
+  const xmlDocCache = new Map<string, Document | null>();
+  const relsCache = new Map<string, Map<string, { type: string; target: string }>>();
+  const themeCache = new Map<string, PptxThemeData>();
+
+  const loadXmlDoc = async (partPath: string): Promise<Document | null> => {
+    if (xmlDocCache.has(partPath)) return xmlDocCache.get(partPath)!;
+    const entry = zip.file(partPath);
+    if (!entry) {
+      xmlDocCache.set(partPath, null);
+      return null;
+    }
+    try {
+      const xmlStr = await entry.async("string");
+      const doc = parser.parseFromString(xmlStr, "application/xml");
+      xmlDocCache.set(partPath, doc);
+      return doc;
+    } catch {
+      xmlDocCache.set(partPath, null);
+      return null;
+    }
+  };
+
+  const loadRels = async (partPath: string): Promise<Map<string, { type: string; target: string }>> => {
+    if (relsCache.has(partPath)) return relsCache.get(partPath)!;
+    const relsEntry = zip.file(getRelsPathForPart(partPath));
+    if (!relsEntry) {
+      const empty = new Map<string, { type: string; target: string }>();
+      relsCache.set(partPath, empty);
+      return empty;
+    }
+    try {
+      const relsXml = await relsEntry.async("string");
+      const parsed = extractRelationships(relsXml);
+      relsCache.set(partPath, parsed);
+      return parsed;
+    } catch {
+      const empty = new Map<string, { type: string; target: string }>();
+      relsCache.set(partPath, empty);
+      return empty;
+    }
+  };
+
+  const loadTheme = async (themePath: string): Promise<PptxThemeData> => {
+    if (themeCache.has(themePath)) return themeCache.get(themePath)!;
+    const entry = zip.file(themePath);
+    if (!entry) return { scheme: { dk1: "#000000", lt1: "#ffffff" }, bgFillStyles: [], fillStyles: [] };
+    try {
+      const xml = await entry.async("string");
+      const data = parsePptxTheme(xml);
+      themeCache.set(themePath, data);
+      return data;
+    } catch {
+      return { scheme: { dk1: "#000000", lt1: "#ffffff" }, bgFillStyles: [], fillStyles: [] };
+    }
+  };
+
+  // Load presentation.xml for exact slide order and slide dimensions
+  const presDoc = await loadXmlDoc("ppt/presentation.xml");
+  const slideDims = getSlideDimensions(presDoc);
+  const slideArea = slideDims.w * slideDims.h;
+  const presRels = await loadRels("ppt/presentation.xml");
+
+  // Default theme fallback
+  let defaultTheme: PptxThemeData = {
+    scheme: { dk1: "#000000", lt1: "#ffffff" },
+    bgFillStyles: [],
+    fillStyles: [],
+  };
+  const firstThemePath = Object.keys(zip.files)
+    .filter((n) => /^ppt\/theme\/theme\d*\.xml$/i.test(n) && !zip.files[n].dir)
+    .sort()[0];
+  if (firstThemePath) {
+    defaultTheme = await loadTheme(firstThemePath);
+  }
+
+  // 1. Determine TRUE slide order from ppt/presentation.xml + include ANY unlisted slide XMLs
+  const orderedSlidePaths: string[] = [];
+  const seenSlidePaths = new Set<string>();
+
+  if (presDoc) {
+    const sldIds = Array.from(presDoc.getElementsByTagName("*")).filter(
+      (el) => getLocalName(el) === "sldid"
+    );
+    for (const sld of sldIds) {
+      const rId =
+        sld.getAttribute("r:id") ||
+        sld.getAttributeNS(
+          "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+          "id"
+        ) ||
+        "";
+      const rel = presRels.get(rId);
+      if (rel?.target) {
+        const path = resolvePptxTarget("ppt", rel.target);
+        if (zip.file(path) && !seenSlidePaths.has(path)) {
+          orderedSlidePaths.push(path);
+          seenSlidePaths.add(path);
+        }
+      }
+    }
+  }
+
+  const allSlideXmls = Object.keys(zip.files)
+    .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name) && !zip.files[name].dir)
+    .sort((a, b) => {
+      const numA = parseInt(a.match(/slide(\d+)\.xml/i)?.[1] || "0", 10);
+      const numB = parseInt(b.match(/slide(\d+)\.xml/i)?.[1] || "0", 10);
+      return numA - numB;
+    });
+
+  for (const sPath of allSlideXmls) {
+    if (!seenSlidePaths.has(sPath)) {
+      orderedSlidePaths.push(sPath);
+      seenSlidePaths.add(sPath);
+    }
   }
 
   if (orderedSlidePaths.length === 0) {
     throw new Error("Tidak ditemukan slide terbaca di dalam file PowerPoint (.pptx).");
   }
 
-  const parsedSlides: {
-    index: number;
-    text: string;
-    imagePath?: string;
-    localImageUrl?: string;
-  }[] = [];
+  // Extract explicit <p:bg> fill (image/video blipFill, gradFill, solidFill, bgRef)
+  const extractPartBg = async (
+    partPath: string,
+    doc: Document | null,
+    rels: Map<string, { type: string; target: string }>,
+    theme: PptxThemeData,
+    clrMap: Record<string, string>
+  ): Promise<ExtractedSlideBg | null> => {
+    if (!doc) return null;
+    const cSld = findFirstDescendant(doc.documentElement, "csld");
+    const bgEl = findDirectChild(cSld, "bg");
+    if (!bgEl) return null;
+    const baseDir = getDirOfPart(partPath);
 
-  let mediaSavedCount = 0;
-  const savedMediaCache = new Map<string, string>();
-  const batchId = Date.now().toString(36);
+    const resolveFillNode = async (fillContainer: Element): Promise<ExtractedSlideBg | null> => {
+      const blipFill = findDirectChild(fillContainer, "blipfill");
+      if (blipFill) {
+        const blip = findDirectChild(blipFill, "blip");
+        const rId = getRelEmbedId(blip);
+        const rel = rId ? rels.get(rId) : undefined;
+        if (rel?.target) {
+          const mediaPath = resolvePptxTarget(baseDir, rel.target);
+          const saved = await persistZipMedia(mediaPath);
+          if (saved) {
+            return { value: saved.url, isMedia: true, isVideo: saved.isVideo, fit: "cover" };
+          }
+        }
+      }
+      const gradFill = findDirectChild(fillContainer, "gradfill");
+      if (gradFill) {
+        const css = parseGradFillToCss(gradFill, theme, clrMap);
+        if (css) return { value: css, isMedia: false, isVideo: false, fit: "cover" };
+      }
+      const solidFill = findDirectChild(fillContainer, "solidfill");
+      if (solidFill) {
+        const hex = parsePptxColorNode(solidFill, theme, clrMap);
+        if (hex) return { value: hex, isMedia: false, isVideo: false, fit: "cover" };
+      }
+      return null;
+    };
 
-  for (let i = 0; i < orderedSlidePaths.length; i++) {
-    const slidePath = orderedSlidePaths[i];
-    const xmlStr = await zip.file(slidePath)!.async("string");
-    let text = "";
-
-    try {
-      const xmlDoc = parser.parseFromString(xmlStr, "application/xml");
-      text = extractPptxSlideText(xmlDoc);
-    } catch {
-      const matches = xmlStr.match(/<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>/gi) || [];
-      text = matches
-        .map((m) => decodeXmlEntities(m.replace(/<[^>]+>/g, "")).trim())
-        .filter(Boolean)
-        .join("\n");
+    const bgPr = findDirectChild(bgEl, "bgpr");
+    if (bgPr) {
+      const res = await resolveFillNode(bgPr);
+      if (res) return res;
     }
 
-    // Look for primary embedded image on this slide (useful for image-only announcements / lyrics slides)
-    let imageZipPath: string | undefined;
-    const relsPath = slidePath.replace(/^ppt\/slides\//i, "ppt/slides/_rels/") + ".rels";
-    const relsFile = zip.file(relsPath);
-    if (relsFile) {
-      try {
-        const relsXml = await relsFile.async("string");
-        const relsMap = extractRelationships(relsXml);
-        for (const rel of relsMap.values()) {
-          if (rel.type.toLowerCase().includes("/image")) {
-            const candidate = resolvePptxTarget("ppt/slides", rel.target);
-            if (zip.file(candidate) && /\.(png|jpe?g|gif|webp|bmp)$/i.test(candidate)) {
-              imageZipPath = candidate;
+    const bgRef = findDirectChild(bgEl, "bgref");
+    if (bgRef) {
+      const idx = parseInt(bgRef.getAttribute("idx") || "0", 10);
+      if (idx >= 1001 && theme.bgFillStyles[idx - 1001]) {
+        const styleEl = theme.bgFillStyles[idx - 1001];
+        const tag = getLocalName(styleEl);
+        if (tag === "solidfill") {
+          const override = parsePptxColorNode(bgRef, theme, clrMap);
+          const hex = override || parsePptxColorNode(styleEl, theme, clrMap);
+          if (hex) return { value: hex, isMedia: false, isVideo: false, fit: "cover" };
+        } else if (tag === "gradfill") {
+          const css = parseGradFillToCss(styleEl, theme, clrMap);
+          if (css) return { value: css, isMedia: false, isVideo: false, fit: "cover" };
+        } else if (tag === "blipfill") {
+          const blip = findDirectChild(styleEl, "blip");
+          const rId = getRelEmbedId(blip);
+          const rel = rId ? rels.get(rId) : undefined;
+          if (rel?.target) {
+            const mediaPath = resolvePptxTarget(baseDir, rel.target);
+            const saved = await persistZipMedia(mediaPath);
+            if (saved) return { value: saved.url, isMedia: true, isVideo: saved.isVideo, fit: "cover" };
+          }
+        }
+      }
+      const refColor = parsePptxColorNode(bgRef, theme, clrMap);
+      if (refColor) return { value: refColor, isMedia: false, isVideo: false, fit: "cover" };
+    }
+
+    return null;
+  };
+
+  // Extract largest full-bleed/background picture or embedded video on any part (slide, layout, or master)
+  const extractPartMediaPics = async (
+    partPath: string,
+    doc: Document | null,
+    rels: Map<string, { type: string; target: string }>
+  ): Promise<{
+    largestBg: { url: string; isVideo: boolean; ratio: number } | null;
+    videoUrl: string | null;
+    cornerLeft?: string;
+    cornerRight?: string;
+  }> => {
+    if (!doc) return { largestBg: null, videoUrl: null };
+    const baseDir = getDirOfPart(partPath);
+    const pics = Array.from(doc.getElementsByTagName("*")).filter(
+      (el) => getLocalName(el) === "pic"
+    );
+
+    const candidates: { url: string; isVideo: boolean; ratio: number; centerX: number }[] = [];
+    let videoUrl: string | null = null;
+
+    for (const pic of pics) {
+      const rect = extractPictureRect(pic);
+      const area = Math.max(0, rect.cx * rect.cy);
+      const ratio = slideArea > 0 ? area / slideArea : 0;
+      const centerX = rect.x + rect.cx / 2;
+
+      // Check for embedded video on this <p:pic>
+      const videoFileEl = findFirstDescendant(pic, "videofile");
+      if (videoFileEl && !videoUrl) {
+        const vId = getRelEmbedId(videoFileEl);
+        const vRel = vId ? rels.get(vId) : undefined;
+        if (vRel?.target) {
+          const vPath = resolvePptxTarget(baseDir, vRel.target);
+          const savedVid = await persistZipMedia(vPath, true);
+          if (savedVid) videoUrl = savedVid.url;
+        }
+      }
+
+      const blip = findFirstDescendant(pic, "blip");
+      const rId = getRelEmbedId(blip);
+      const rel = rId ? rels.get(rId) : undefined;
+      if (rel?.target) {
+        const mPath = resolvePptxTarget(baseDir, rel.target);
+        const saved = await persistZipMedia(mPath);
+        if (saved) {
+          candidates.push({ url: saved.url, isVideo: saved.isVideo, ratio, centerX });
+        }
+      }
+    }
+
+    // Fallback: check rels directly for any unreferenced video/media file
+    if (!videoUrl) {
+      for (const rel of rels.values()) {
+        if (
+          rel.type.toLowerCase().includes("/video") ||
+          rel.type.toLowerCase().includes("/media")
+        ) {
+          const vPath = resolvePptxTarget(baseDir, rel.target);
+          if (isSupportedSlideVideo(vPath)) {
+            const savedVid = await persistZipMedia(vPath, true);
+            if (savedVid) {
+              videoUrl = savedVid.url;
               break;
             }
           }
         }
-      } catch {}
-    }
-
-    let localImageUrl: string | undefined;
-    if (imageZipPath && !text) {
-      // Save embedded image for image-only slides so they display natively!
-      if (savedMediaCache.has(imageZipPath)) {
-        localImageUrl = savedMediaCache.get(imageZipPath);
-      } else {
-        try {
-          const imgBlobData = await zip.file(imageZipPath)!.async("uint8array");
-          const mime = inferImageMimeFromPath(imageZipPath);
-          const rawImgName = imageZipPath.split("/").pop() || `slide_${i + 1}.png`;
-          const safeImgName = `pptx_${batchId}_${rawImgName.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
-          const localUrl = `/local-media/${safeImgName}`;
-          const blob = new Blob([imgBlobData.buffer as ArrayBuffer], { type: mime });
-          await saveMedia(localUrl, blob, safeImgName, mime, { mediaKind: "image" });
-          savedMediaCache.set(imageZipPath, localUrl);
-          localImageUrl = localUrl;
-          mediaSavedCount++;
-        } catch {}
       }
     }
 
-    parsedSlides.push({
-      index: i + 1,
-      text,
-      imagePath: imageZipPath,
-      localImageUrl,
-    });
-  }
+    candidates.sort((a, b) => b.ratio - a.ratio);
+    const largestBg = candidates[0]
+      ? { url: candidates[0].url, isVideo: candidates[0].isVideo, ratio: candidates[0].ratio }
+      : null;
 
-  const hasImageOnlySlides = parsedSlides.some((s) => Boolean(s.localImageUrl));
-
-  let schedule: ScheduleItem[];
-  if (hasImageOnlySlides) {
-    // Keep image slides individually so each slide displays its own embedded background image
-    schedule = parsedSlides
-      .filter((s) => s.text || s.localImageUrl)
-      .map((s, idx) => ({
-        id: makeId("pptx-slide", idx),
-        title: s.text ? `${baseTitle} - Slide ${s.index}` : `${baseTitle} (Slide ${s.index})`,
-        type: "slide" as const,
-        verses: [s.text || " "],
-        verseLabels: [`Slide ${s.index}`],
-        ...(s.localImageUrl ? { backgroundOverride: s.localImageUrl, bgFit: "contain" as const } : {}),
-      }));
-  } else {
-    const nonEmptyVerses = parsedSlides
-      .map((s) => ({ index: s.index, text: s.text }))
-      .filter((s) => s.text.length > 0);
-
-    if (nonEmptyVerses.length === 0) {
-      nonEmptyVerses.push({ index: 1, text: "(Slide PowerPoint tanpa teks terbaca)" });
+    let cornerLeft: string | undefined;
+    let cornerRight: string | undefined;
+    for (let i = 1; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (c.isVideo || c.url === largestBg?.url) continue;
+      if (c.ratio > 0 && c.ratio < 0.25) {
+        if (c.centerX < slideDims.w / 2 && !cornerLeft) cornerLeft = c.url;
+        else if (c.centerX >= slideDims.w / 2 && !cornerRight) cornerRight = c.url;
+      }
     }
 
-    schedule = [
-      {
-        id: makeId("pptx", 0),
-        title: baseTitle,
-        type: "slide",
-        verses: nonEmptyVerses.map((v) => v.text),
-        verseLabels: nonEmptyVerses.map((v) => `Slide ${v.index}`),
-      },
-    ];
+    return { largestBg, videoUrl, cornerLeft, cornerRight };
+  };
+
+  // Collect ALL slides in exact order — NEVER skip a slide!
+  const verses: string[] = [];
+  const verseLabels: string[] = [];
+  const slideBackgrounds: (string | undefined)[] = [];
+  const slideStyles: (SlideStyleOverride | undefined)[] = [];
+
+  for (let i = 0; i < orderedSlidePaths.length; i++) {
+    const slidePath = orderedSlidePaths[i];
+    const slideDoc = await loadXmlDoc(slidePath);
+    const slideRels = await loadRels(slidePath);
+    const slideBaseDir = getDirOfPart(slidePath);
+
+    // Resolve Slide Layout -> Slide Master -> Theme
+    let layoutPath = "";
+    let masterPath = "";
+    let theme = defaultTheme;
+    let clrMap: Record<string, string> = { bg1: "lt1", tx1: "dk1", bg2: "lt2", tx2: "dk2" };
+
+    for (const rel of slideRels.values()) {
+      if (rel.type.toLowerCase().includes("/slidelayout")) {
+        layoutPath = resolvePptxTarget(slideBaseDir, rel.target);
+        break;
+      }
+    }
+    const layoutDoc = layoutPath ? await loadXmlDoc(layoutPath) : null;
+    const layoutRels = layoutPath ? await loadRels(layoutPath) : new Map();
+
+    if (layoutPath) {
+      const layoutDir = getDirOfPart(layoutPath);
+      for (const rel of layoutRels.values()) {
+        if (rel.type.toLowerCase().includes("/slidemaster")) {
+          masterPath = resolvePptxTarget(layoutDir, rel.target);
+          break;
+        }
+      }
+    }
+    const masterDoc = masterPath ? await loadXmlDoc(masterPath) : null;
+    const masterRels = masterPath ? await loadRels(masterPath) : new Map();
+
+    if (masterDoc) {
+      clrMap = parseColorMap(masterDoc);
+      const masterDir = getDirOfPart(masterPath);
+      for (const rel of masterRels.values()) {
+        if (rel.type.toLowerCase().includes("/theme")) {
+          const tPath = resolvePptxTarget(masterDir, rel.target);
+          theme = await loadTheme(tPath);
+          break;
+        }
+      }
+    }
+
+    // 1. Extract text & style from slide XML + linked SmartArt diagrams
+    let text = "";
+    let textColor: string | undefined;
+    let textAlign: "left" | "center" | "right" | undefined;
+    let textBold: boolean | undefined;
+    let textItalic: boolean | undefined;
+
+    if (slideDoc) {
+      const extracted = extractPptxSlideTextAndStyle(slideDoc, theme, clrMap);
+      text = extracted.text;
+      textColor = extracted.textColor;
+      textAlign = extracted.textAlign;
+      textBold = extracted.textBold;
+      textItalic = extracted.textItalic;
+    }
+
+    // Follow SmartArt/Diagram XMLs if linked on this slide
+    const extraTexts: string[] = [];
+    for (const rel of slideRels.values()) {
+      if (rel.type.toLowerCase().includes("/diagramdata") || /diagrams\/data\d+\.xml$/i.test(rel.target)) {
+        const dPath = resolvePptxTarget(slideBaseDir, rel.target);
+        const dDoc = await loadXmlDoc(dPath);
+        if (dDoc) {
+          const dExtracted = extractPptxSlideTextAndStyle(dDoc, theme, clrMap);
+          if (dExtracted.text) extraTexts.push(dExtracted.text);
+        }
+      }
+    }
+    if (extraTexts.length > 0) {
+      text = [text, ...extraTexts].filter(Boolean).join("\n").trim();
+    }
+
+    // 2. Resolve slide background & media across full OOXML inheritance chain
+    const slideMedia = await extractPartMediaPics(slidePath, slideDoc, slideRels);
+    const hideMasterBg = slideDoc?.documentElement?.getAttribute("showMasterSp") === "0";
+
+    let bg: ExtractedSlideBg | null = null;
+
+    // Priority A: Embedded video on slide
+    if (slideMedia.videoUrl) {
+      bg = { value: slideMedia.videoUrl, isMedia: true, isVideo: true, fit: "cover" };
+    }
+    // Priority B: Full-bleed / large picture pasted directly on slide (>= 45% area, e.g. Canva / worship photo)
+    if (!bg && slideMedia.largestBg && slideMedia.largestBg.ratio >= 0.45) {
+      bg = {
+        value: slideMedia.largestBg.url,
+        isMedia: true,
+        isVideo: slideMedia.largestBg.isVideo,
+        fit: !text ? "contain" : "cover",
+      };
+    }
+    // Priority C: Slide's own <p:bg>
+    if (!bg) {
+      bg = await extractPartBg(slidePath, slideDoc, slideRels, theme, clrMap);
+    }
+    // Priority D: Slide Layout's <p:bg> or full-bleed background picture
+    if (!bg && layoutPath) {
+      bg = await extractPartBg(layoutPath, layoutDoc, layoutRels, theme, clrMap);
+      if (!bg && !hideMasterBg) {
+        const layoutMedia = await extractPartMediaPics(layoutPath, layoutDoc, layoutRels);
+        if (layoutMedia.videoUrl) {
+          bg = { value: layoutMedia.videoUrl, isMedia: true, isVideo: true, fit: "cover" };
+        } else if (layoutMedia.largestBg && layoutMedia.largestBg.ratio >= 0.35) {
+          bg = { value: layoutMedia.largestBg.url, isMedia: true, isVideo: layoutMedia.largestBg.isVideo, fit: "cover" };
+        }
+      }
+    }
+    // Priority E: Slide Master's <p:bg> or full-bleed background picture
+    if (!bg && masterPath) {
+      bg = await extractPartBg(masterPath, masterDoc, masterRels, theme, clrMap);
+      if (!bg && !hideMasterBg) {
+        const masterMedia = await extractPartMediaPics(masterPath, masterDoc, masterRels);
+        if (masterMedia.videoUrl) {
+          bg = { value: masterMedia.videoUrl, isMedia: true, isVideo: true, fit: "cover" };
+        } else if (masterMedia.largestBg && masterMedia.largestBg.ratio >= 0.35) {
+          bg = { value: masterMedia.largestBg.url, isMedia: true, isVideo: masterMedia.largestBg.isVideo, fit: "cover" };
+        }
+      }
+    }
+    // Priority F: ANY image on the slide (even if smaller than 45% area, when slide has no other background)
+    if (!bg && slideMedia.largestBg) {
+      bg = {
+        value: slideMedia.largestBg.url,
+        isMedia: true,
+        isVideo: slideMedia.largestBg.isVideo,
+        fit: !text ? "contain" : "cover",
+      };
+    }
+    // Priority G: Dominant shape fill on vector-only slides
+    if (!bg && slideDoc) {
+      const shapes = Array.from(slideDoc.getElementsByTagName("*")).filter(
+        (el) => getLocalName(el) === "sp"
+      );
+      for (const sp of shapes) {
+        const spPr = findDirectChild(sp, "sppr");
+        if (!spPr) continue;
+        const grad = findDirectChild(spPr, "gradfill");
+        if (grad) {
+          const css = parseGradFillToCss(grad, theme, clrMap);
+          if (css) {
+            bg = { value: css, isMedia: false, isVideo: false, fit: "cover" };
+            break;
+          }
+        }
+        const solid = findDirectChild(spPr, "solidfill");
+        if (solid) {
+          const hex = parsePptxColorNode(solid, theme, clrMap);
+          if (hex) {
+            bg = { value: hex, isMedia: false, isVideo: false, fit: "cover" };
+            break;
+          }
+        }
+      }
+    }
+    // Priority H: Theme background color fallback (usually white or dark theme bg1)
+    if (!bg && theme.scheme[clrMap.bg1 || "lt1"]) {
+      const bg1Hex = theme.scheme[clrMap.bg1 || "lt1"];
+      bg = { value: bg1Hex, isMedia: false, isVideo: false, fit: "cover" };
+    }
+
+    // Ensure readable text contrast if slide has a solid light/dark background & no explicit run color
+    if (!textColor && bg && !bg.isMedia && bg.value.startsWith("#")) {
+      const brightness = getColorBrightness(bg.value);
+      textColor = brightness > 155 ? "#111827" : "#ffffff";
+    }
+
+    const slideBgValue = bg?.value;
+    const styleOverride: SlideStyleOverride = {
+      ...(slideBgValue ? { backgroundOverride: slideBgValue, bgFit: bg?.fit || "cover" } : {}),
+      ...(textColor ? { textColor } : {}),
+      ...(textAlign ? { textAlign } : {}),
+      ...(textBold ? { textBold } : {}),
+      ...(textItalic ? { textItalic } : {}),
+      textTransform: "none",
+      textShadow: bg?.isMedia ? true : false,
+      ...(slideMedia.cornerLeft ? { logoLeftUrl: slideMedia.cornerLeft } : {}),
+      ...(slideMedia.cornerRight ? { logoRightUrl: slideMedia.cornerRight } : {}),
+    };
+
+    // NEVER drop slides! Image-only or shape-only slides stay in exact order.
+    verses.push(text || (slideBgValue ? " " : `(Slide ${i + 1})`));
+    verseLabels.push(`Slide ${i + 1}`);
+    slideBackgrounds.push(slideBgValue);
+    slideStyles.push(styleOverride);
   }
+
+  const schedule: ScheduleItem[] = [
+    {
+      id: makeId("pptx", 0),
+      title: baseTitle,
+      type: "slide",
+      verses,
+      verseLabels,
+      slideBackgrounds,
+      slideStyles,
+      textTransform: "none",
+    },
+  ];
 
   return {
     schedule,
@@ -1311,7 +2079,6 @@ async function parseEasyWorshipZip(zip: JSZip, fileName: string): Promise<Parsed
   // 6. Check RTF / TXT entries inside .ewsx / .zip
   if (schedule.length === 0) {
     const textEntries = entries.filter((e) => /\.(rtf|txt)$/i.test(e));
-    textEntries.forEach((name) => name);
     for (let i = 0; i < textEntries.length; i++) {
       const name = textEntries[i];
       try {
@@ -1332,6 +2099,62 @@ async function parseEasyWorshipZip(zip: JSZip, fileName: string): Promise<Parsed
         }
       } catch {}
     }
+  }
+
+  // Extract standalone embedded image/video media inside EasyWorship .ewsx/.zip archives
+  const ewBatchId = Date.now().toString(36);
+  const mediaEntries = entries.filter((e) => isSupportedSlideImage(e) || isSupportedSlideVideo(e));
+  const savedMediaByName = new Map<string, string>();
+  for (const mName of mediaEntries) {
+    try {
+      const rawBytes = await zip.file(mName)!.async("uint8array");
+      if (!rawBytes || rawBytes.byteLength === 0) continue;
+      const isVid = isSupportedSlideVideo(mName);
+      const mime = isVid ? inferMediaMime(mName, "video") : inferImageMimeFromPath(mName);
+      const base = mName.split("/").pop() || (isVid ? "ew_video.mp4" : "ew_image.png");
+      const safeName = `ew_${ewBatchId}_${base.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+      const localUrl = `/local-media/${safeName}`;
+      await saveMedia(localUrl, new Blob([rawBytes.buffer as ArrayBuffer], { type: mime }), safeName, mime, {
+        mediaKind: isVid ? "video" : "image",
+      });
+      savedMediaByName.set(base.toLowerCase(), localUrl);
+      mediaSavedCount++;
+    } catch {}
+  }
+
+  // If media files were found inside .ewsx/.zip, attach matched media or append standalone media slides
+  if (savedMediaByName.size > 0 && schedule.length > 0) {
+    const firstMediaUrl = Array.from(savedMediaByName.values())[0];
+    schedule.forEach((item) => {
+      if (!item.backgroundOverride) {
+        const lowerTitle = item.title.toLowerCase();
+        for (const [mFile, mUrl] of savedMediaByName.entries()) {
+          const stem = stripExtension(mFile);
+          if (stem && (lowerTitle.includes(stem) || stem.includes(lowerTitle))) {
+            item.backgroundOverride = mUrl;
+            item.bgFit = "contain";
+            break;
+          }
+        }
+      }
+      if (!item.backgroundOverride && item.verses.every((v) => v.includes("[Slide Presentasi / Media]"))) {
+        item.backgroundOverride = firstMediaUrl;
+        item.bgFit = "contain";
+      }
+    });
+  } else if (savedMediaByName.size > 0 && schedule.length === 0) {
+    const mediaUrls = Array.from(savedMediaByName.entries());
+    schedule.push({
+      id: makeId("ew-media", 0),
+      title: stripExtension(fileName),
+      type: "slide",
+      verses: mediaUrls.map(() => " "),
+      verseLabels: mediaUrls.map(([mFile], idx) => stripExtension(mFile) || `Slide ${idx + 1}`),
+      slideBackgrounds: mediaUrls.map(([, url]) => url),
+      slideStyles: mediaUrls.map(([, url]) => ({ backgroundOverride: url, bgFit: "contain", textTransform: "none" })),
+      backgroundOverride: mediaUrls[0][1],
+      bgFit: "contain",
+    });
   }
 
   // 7. Last resort: carve RTF blocks out of any remaining binary entry inside the archive

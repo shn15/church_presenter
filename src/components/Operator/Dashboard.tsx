@@ -14,6 +14,14 @@ import { useNavigate } from "react-router-dom";
 import { getPublicUrl, openProjectorExtendWindow } from "../../lib/projectorUtils";
 import { getActiveAccount, getItemAccount } from "../../lib/accountManager";
 import {
+  DEFAULT_SLIDE_FONT_FAMILY,
+  computeAutoSlideFontCqw,
+  getSlideFontClass,
+  getSlideFontFamilyCss,
+  resolveSlideFontFamily,
+} from "../../lib/autoTextFit";
+import { consumePendingLaunchFile } from "../../lib/pendingFileLaunch";
+import {
   UiTheme,
   getUiTheme,
   setUiTheme,
@@ -247,7 +255,7 @@ const MASTER_THEMES = [
     name: "Classic Midnight (Default)",
     desc: "Latar hitam polos dengan teks putih terpusat",
     background: "#000000",
-    fontFamily: "Sans / Inter",
+    fontFamily: DEFAULT_SLIDE_FONT_FAMILY,
     textAlign: "center" as const,
     textPosition: "center" as const,
     textBold: true,
@@ -578,6 +586,10 @@ export default function OperatorDashboard() {
       // If the existing label is empty, it is a split/continuation slide, so keep it empty
       if (existingLabel === "") {
         return "";
+      }
+      // Preserve explicit admin split part labels like "Ayat 1 (1/2)" or "Reff (2/3)"
+      if (existingLabel && /\(\d+\/\d+\)\s*$/.test(existingLabel.trim())) {
+        return existingLabel.trim();
       }
 
       if (isBible) {
@@ -942,10 +954,14 @@ export default function OperatorDashboard() {
                 mapping[`/local-media/${filename}`] = localUrl;
               }
 
+              const isImportedSlideAsset =
+                cleanPath.startsWith("/local-media/") &&
+                /^(?:pptx|ew)_/i.test(filename);
               if (
-                cleanPath.startsWith("/backgrounds/") ||
-                cleanPath.startsWith("/local-media/") ||
-                cleanPath.startsWith("/uploads/")
+                !isImportedSlideAsset &&
+                (cleanPath.startsWith("/backgrounds/") ||
+                  cleanPath.startsWith("/local-media/") ||
+                  cleanPath.startsWith("/uploads/"))
               ) {
                 const canonicalPath =
                   cleanPath.startsWith("/local-media/") && filename && folderFileNames.has(filename)
@@ -1349,6 +1365,8 @@ export default function OperatorDashboard() {
   };
 
   const [showProjectionDropdown, setShowProjectionDropdown] = useState(false);
+  const [showSplitDropdown, setShowSplitDropdown] = useState(false);
+  const [splitScope, setSplitScope] = useState<"all" | "current">("all");
   const [showSaveModal, setShowSaveModal] = useState(false);
   const [showPresentationModal, setShowPresentationModal] = useState(false);
   const [presentationName, setPresentationName] = useState("");
@@ -1425,6 +1443,67 @@ export default function OperatorDashboard() {
         }
         setShowOpenModal(false);
         setActiveTab("schedule");
+        if (normalizedSchedule.length > 0) {
+          const firstItem = normalizedSchedule[0] as any;
+          setSelectedSong(firstItem);
+          const firstIsBible =
+            String(firstItem.id || "").startsWith("bible-") ||
+            firstItem.type === "bible";
+          const firstVerseRaw = Array.isArray(firstItem.verses)
+            ? firstItem.verses[0] || ""
+            : "";
+          const firstBibleNum = firstIsBible
+            ? getBibleVerseLabel(firstItem.verseLabels || [], 0)
+            : "";
+          const firstVerse = firstIsBible
+            ? `${firstBibleNum}. ${firstVerseRaw}`
+            : firstVerseRaw;
+          const firstTitle = firstIsBible
+            ? `${String(firstItem.title || "").split(":")[0]}:${firstBibleNum}`
+            : firstItem.title || file.name.replace(/\.[^/.]+$/, "");
+          const firstSlideStyle = firstItem.slideStyles?.[0] || {};
+          const firstSlideBg =
+            firstItem.slideBackgrounds?.[0] ||
+            firstSlideStyle.backgroundOverride ||
+            firstItem.backgroundOverride;
+          const initialSlide: Slide = {
+            content: firstVerse,
+            title: firstTitle,
+            parentId: firstItem.id,
+            slideIdx: 0,
+            background: firstSlideBg || "#000000",
+            type: firstIsBible ? "scripture" : "lyrics",
+            textColor: firstSlideStyle.textColor ?? firstItem.textColor,
+            fontSizeMode:
+              firstSlideStyle.fontSizeMode ?? firstItem.fontSizeMode,
+            fontSize: firstSlideStyle.fontSize ?? firstItem.fontSize,
+            textAlign: firstSlideStyle.textAlign ?? firstItem.textAlign,
+            textPosition:
+              firstSlideStyle.textPosition ?? firstItem.textPosition,
+            textBold: firstSlideStyle.textBold ?? firstItem.textBold,
+            textItalic: firstSlideStyle.textItalic ?? firstItem.textItalic,
+            textShadow: firstSlideStyle.textShadow ?? firstItem.textShadow,
+            fontFamily: firstItem.fontFamily,
+            textTransform:
+              firstSlideStyle.textTransform ?? firstItem.textTransform,
+            textTracking: firstItem.textTracking,
+            textSpacing: firstItem.textSpacing,
+            textWidth: firstItem.textWidth,
+            textHeight: firstItem.textHeight,
+            backgroundOverride: firstSlideBg,
+            bgOpacity: firstSlideStyle.bgOpacity ?? firstItem.bgOpacity,
+            bgBrightness:
+              firstSlideStyle.bgBrightness ?? firstItem.bgBrightness,
+            bgBlur: firstSlideStyle.bgBlur ?? firstItem.bgBlur,
+            bgFit: firstSlideStyle.bgFit ?? firstItem.bgFit,
+            logoLeftUrl: firstSlideStyle.logoLeftUrl ?? firstItem.logoLeftUrl,
+            logoRightUrl:
+              firstSlideStyle.logoRightUrl ?? firstItem.logoRightUrl,
+            logoUrl: firstSlideStyle.logoUrl ?? firstItem.logoUrl,
+          };
+          setPreviewSlide(initialSlide);
+          standbySlide.current = initialSlide;
+        }
         if (normalizedSchedule.length === 0) {
           showToast(
             `Proyek "${file.name}" berhasil dibuka (jadwal kosong).`,
@@ -1451,6 +1530,10 @@ export default function OperatorDashboard() {
 
   // Support OS file launch (Chromium/Edge PWA file_handlers for .chr / .ewsx / .ews / .ewp)
   useEffect(() => {
+    const queued = consumePendingLaunchFile();
+    if (queued) {
+      void handleUploadScheduleFile(queued);
+    }
     if (typeof window === "undefined") return;
     const launchQueue = (window as any).launchQueue;
     if (!launchQueue || typeof launchQueue.setConsumer !== "function") return;
@@ -4493,87 +4576,76 @@ export default function OperatorDashboard() {
     slideIdx?: number,
   ) => {
     let styleObj: any = {};
+    let sourceItem: any = null;
     if (parentId) {
       // Look up schedule item or active song for custom styling
       const schItem = schedule.find(
         (s) => s.id === parentId || s.songId === parentId,
       );
       if (schItem) {
-        styleObj = {
-          textColor: schItem.textColor,
-          fontSizeMode: schItem.fontSizeMode,
-          fontSize: schItem.fontSize,
-          textAlign: schItem.textAlign,
-          textPosition: schItem.textPosition,
-          textBold: schItem.textBold,
-          textItalic: schItem.textItalic,
-          textShadow: schItem.textShadow,
-          fontFamily: schItem.fontFamily,
-          textTransform: schItem.textTransform,
-          backgroundOverride: schItem.backgroundOverride,
-          textTracking: schItem.textTracking,
-          textSpacing: schItem.textSpacing,
-          slideTransition: schItem.slideTransition,
-          textAnimation: schItem.textAnimation,
-          animationSpeed: schItem.animationSpeed,
-          textOutline: schItem.textOutline,
-          textOutlineColor: schItem.textOutlineColor,
-          bgOpacity: schItem.bgOpacity,
-          bgBrightness: schItem.bgBrightness,
-          bgBlur: schItem.bgBlur,
-          bgFit: schItem.bgFit,
-          bgScale: schItem.bgScale,
-          logoLeftUrl: schItem.logoLeftUrl,
-          logoRightUrl: schItem.logoRightUrl,
-          logoUrl: schItem.logoUrl,
-          logoPosition: schItem.logoPosition,
-          shapeDecoration: schItem.shapeDecoration,
-          bgPositionX: schItem.bgPositionX,
-          bgPositionY: schItem.bgPositionY,
-        };
+        sourceItem = schItem;
       } else if (selectedSong && selectedSong.id === parentId) {
-        const sSong = selectedSong as any;
+        sourceItem = selectedSong as any;
+      }
+      if (sourceItem) {
         styleObj = {
-          textColor: sSong.textColor,
-          fontSizeMode: sSong.fontSizeMode,
-          fontSize: sSong.fontSize,
-          textAlign: sSong.textAlign,
-          textPosition: sSong.textPosition,
-          textBold: sSong.textBold,
-          textItalic: sSong.textItalic,
-          textShadow: sSong.textShadow,
-          fontFamily: sSong.fontFamily,
-          textTransform: sSong.textTransform,
-          backgroundOverride: sSong.backgroundOverride,
-          textTracking: sSong.textTracking,
-          textSpacing: sSong.textSpacing,
-          slideTransition: sSong.slideTransition,
-          textAnimation: sSong.textAnimation,
-          animationSpeed: sSong.animationSpeed,
-          textOutline: sSong.textOutline,
-          textOutlineColor: sSong.textOutlineColor,
-          bgOpacity: sSong.bgOpacity,
-          bgBrightness: sSong.bgBrightness,
-          bgBlur: sSong.bgBlur,
-          bgFit: sSong.bgFit,
-          bgScale: sSong.bgScale,
-          logoLeftUrl: sSong.logoLeftUrl,
-          logoRightUrl: sSong.logoRightUrl,
-          logoUrl: sSong.logoUrl,
-          logoPosition: sSong.logoPosition,
-          shapeDecoration: sSong.shapeDecoration,
-          bgPositionX: sSong.bgPositionX,
-          bgPositionY: sSong.bgPositionY,
+          textColor: sourceItem.textColor,
+          fontSizeMode: sourceItem.fontSizeMode,
+          fontSize: sourceItem.fontSize,
+          textAlign: sourceItem.textAlign,
+          textPosition: sourceItem.textPosition,
+          textBold: sourceItem.textBold,
+          textItalic: sourceItem.textItalic,
+          textShadow: sourceItem.textShadow,
+          fontFamily: sourceItem.fontFamily,
+          textTransform: sourceItem.textTransform,
+          backgroundOverride: sourceItem.backgroundOverride,
+          textTracking: sourceItem.textTracking,
+          textSpacing: sourceItem.textSpacing,
+          slideTransition: sourceItem.slideTransition,
+          textAnimation: sourceItem.textAnimation,
+          animationSpeed: sourceItem.animationSpeed,
+          textOutline: sourceItem.textOutline,
+          textOutlineColor: sourceItem.textOutlineColor,
+          bgOpacity: sourceItem.bgOpacity,
+          bgBrightness: sourceItem.bgBrightness,
+          bgBlur: sourceItem.bgBlur,
+          bgFit: sourceItem.bgFit,
+          bgScale: sourceItem.bgScale,
+          logoLeftUrl: sourceItem.logoLeftUrl,
+          logoRightUrl: sourceItem.logoRightUrl,
+          logoUrl: sourceItem.logoUrl,
+          logoPosition: sourceItem.logoPosition,
+          shapeDecoration: sourceItem.shapeDecoration,
+          bgPositionX: sourceItem.bgPositionX,
+          bgPositionY: sourceItem.bgPositionY,
         };
+        if (typeof slideIdx === "number" && slideIdx >= 0) {
+          const perSlideStyle = sourceItem.slideStyles?.[slideIdx];
+          if (perSlideStyle && typeof perSlideStyle === "object") {
+            Object.entries(perSlideStyle).forEach(([k, v]) => {
+              if (v !== undefined) {
+                styleObj[k] = v;
+              }
+            });
+          }
+          const perSlideBg =
+            sourceItem.slideBackgrounds?.[slideIdx] ||
+            perSlideStyle?.backgroundOverride;
+          if (perSlideBg) {
+            styleObj.backgroundOverride = perSlideBg;
+          }
+        }
       }
     }
 
+    const effectiveSlideBg = styleObj.backgroundOverride || activeBackground;
     const newSlide: Slide = {
       content,
       title,
       parentId,
       slideIdx,
-      background: activeBackground,
+      background: effectiveSlideBg,
       type: title.includes(":") ? "scripture" : "lyrics",
       ...styleObj,
     };
@@ -4756,6 +4828,543 @@ export default function OperatorDashboard() {
         type: "announcement",
         isLive: false,
       });
+    }
+  };
+
+  const isSongSplitTitleLabel = (label: string, text?: string): boolean => {
+    const cleanLbl = String(label || "").trim();
+    if (/^(?:judul|judul lagu|title|intro)$/i.test(cleanLbl)) return true;
+    if (!cleanLbl && text && /^(?:judul|judul lagu|title|intro)\b/i.test(text.trim())) {
+      return true;
+    }
+    return false;
+  };
+
+  const stripSplitSuffix = (label: string): string =>
+    String(label || "")
+      .replace(/\s*\(\d+\/\d+\)\s*$/, "")
+      .trim();
+
+  const extractLeadingVerseMarker = (
+    rawText: string,
+  ): { marker: string; body: string } => {
+    const normalized = String(rawText || "").replace(/\r\n/g, "\n").trim();
+    if (!normalized) return { marker: "", body: "" };
+    const rawLines = normalized.split("\n");
+    const firstLine = rawLines[0].trim();
+    const rest = rawLines.slice(1).join("\n").trim();
+    const isStandaloneMarker =
+      rest.length > 0 &&
+      (/^\d{1,3}[.)]?$/.test(firstLine) ||
+        /^(?:reff|reffrain|refrain|chorus|bait\s*\d*|ayat\s*\d*|bridge|pre-?chorus|coda|ending|outro)[:.\s-]*$/i.test(
+          firstLine,
+        ));
+    if (isStandaloneMarker) {
+      return { marker: firstLine, body: rest };
+    }
+    return { marker: "", body: normalized };
+  };
+
+  const splitLyricIntoTargetParts = (
+    rawText: string,
+    targetParts: 1 | 2 | 3 | 4,
+  ): string[] => {
+    const { marker, body } = extractLeadingVerseMarker(rawText);
+    const cleanBody = body.replace(/\r\n/g, "\n").trim();
+    const withMarker = (parts: string[]): string[] => {
+      const filtered = parts.map((p) => p.trim()).filter(Boolean);
+      if (filtered.length === 0) return [String(rawText || "").trim()];
+      if (!marker) return filtered;
+      return [`${marker}\n${filtered[0]}`, ...filtered.slice(1)];
+    };
+
+    if (!cleanBody) return [String(rawText || "").trim()];
+    if (targetParts <= 1) return withMarker([cleanBody]);
+
+    const balanceUnitsByChars = (units: string[], k: number): string[] => {
+      const n = units.length;
+      const clampedK = Math.min(k, n);
+      if (clampedK <= 1) return [units.join("\n")];
+      const prefixChars = new Array<number>(n + 1).fill(0);
+      for (let i = 0; i < n; i++) {
+        prefixChars[i + 1] = prefixChars[i] + units[i].length;
+      }
+      const totalChars = prefixChars[n];
+      const idealUnits = n / clampedK;
+      const idealChars = totalChars / clampedK;
+
+      const INF = 1e12;
+      const dp: number[][] = Array.from({ length: clampedK + 1 }, () =>
+        new Array<number>(n + 1).fill(INF),
+      );
+      const prev: number[][] = Array.from({ length: clampedK + 1 }, () =>
+        new Array<number>(n + 1).fill(-1),
+      );
+      dp[0][0] = 0;
+
+      for (let c = 1; c <= clampedK; c++) {
+        for (let end = c; end <= n - (clampedK - c); end++) {
+          for (let start = c - 1; start < end; start++) {
+            if (dp[c - 1][start] >= INF) continue;
+            const segCount = end - start;
+            const segChars = prefixChars[end] - prefixChars[start];
+            let cost =
+              Math.pow(segCount - idealUnits, 2) * 100 +
+              Math.pow((segChars - idealChars) / 28, 2) * 28;
+            if (end < n) {
+              const lastUnit = units[end - 1];
+              if (/[.!?]["')]*$/.test(lastUnit)) cost -= 50;
+              else if (/[,;:—–]["')]*$/.test(lastUnit)) cost -= 25;
+            }
+            const candidate = dp[c - 1][start] + cost;
+            if (candidate < dp[c][end]) {
+              dp[c][end] = candidate;
+              prev[c][end] = start;
+            }
+          }
+        }
+      }
+
+      const groups: string[][] = [];
+      let cursor = n;
+      for (let c = clampedK; c >= 1; c--) {
+        const start = prev[c][cursor];
+        if (start < 0) break;
+        groups.unshift(units.slice(start, cursor));
+        cursor = start;
+      }
+      return groups.map((g) => g.join("\n").trim()).filter(Boolean);
+    };
+
+    const splitUnitIntoClausesOrWords = (
+      unit: string,
+      needed: number,
+    ): string[] => {
+      const clean = unit.replace(/\s+/g, " ").trim();
+      if (needed <= 1 || !clean) return [clean];
+      const clauses = clean
+        .split(/(?<=[.!?;,—–])\s+/)
+        .map((c) => c.trim())
+        .filter(Boolean);
+      if (clauses.length >= needed) {
+        return balanceUnitsByChars(clauses, needed).map((s) =>
+          s.replace(/\n+/g, " ").trim(),
+        );
+      }
+      const words = clean.split(/\s+/).filter(Boolean);
+      if (words.length < 2) return [clean];
+      const k = Math.min(needed, words.length);
+      const totalLen = words.reduce((sum, w) => sum + w.length, 0);
+      const idealLen = totalLen / k;
+      const chunks: string[] = [];
+      let idx = 0;
+      for (let i = 0; i < k; i++) {
+        if (i === k - 1) {
+          chunks.push(words.slice(idx).join(" "));
+          break;
+        }
+        const remaining = k - i - 1;
+        const maxEnd = words.length - remaining;
+        let current = words[idx];
+        let end = idx + 1;
+        while (end < maxEnd) {
+          const nextLen = current.length + 1 + words[end].length;
+          if (
+            Math.abs(nextLen - idealLen) <= Math.abs(current.length - idealLen)
+          ) {
+            current += " " + words[end];
+            end++;
+          } else {
+            break;
+          }
+        }
+        chunks.push(current);
+        idx = end;
+      }
+      return chunks.filter(Boolean);
+    };
+
+    // 1. Respect natural stanza breaks when count matches exact admin target
+    const stanzas = cleanBody
+      .split(/\n\s*\n+/)
+      .map((s) =>
+        s
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .join("\n"),
+      )
+      .filter(Boolean);
+    if (stanzas.length === targetParts) {
+      return withMarker(stanzas);
+    }
+
+    // 2. Split by lines cleanly when there are enough lines
+    const lines = cleanBody
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    if (lines.length >= targetParts) {
+      return withMarker(balanceUnitsByChars(lines, targetParts));
+    }
+
+    // 3. When fewer lines exist than targetParts, expand the longest line(s)
+    //    at clause/punctuation or word boundaries so ALL verses stay neat and balanced.
+    const expanded = [...lines];
+    while (expanded.length < targetParts) {
+      let longestIdx = -1;
+      let maxWords = 1;
+      for (let i = 0; i < expanded.length; i++) {
+        const wc = expanded[i].split(/\s+/).filter(Boolean).length;
+        if (wc > maxWords) {
+          maxWords = wc;
+          longestIdx = i;
+        }
+      }
+      if (longestIdx === -1) break;
+      const halves = splitUnitIntoClausesOrWords(expanded[longestIdx], 2);
+      if (halves.length < 2) break;
+      expanded.splice(longestIdx, 1, halves[0], halves[1]);
+    }
+
+    if (expanded.length >= targetParts) {
+      return withMarker(balanceUnitsByChars(expanded, targetParts));
+    }
+    return withMarker(expanded);
+  };
+
+  interface LogicalVerseGroup {
+    baseLabel: string;
+    isTitle: boolean;
+    texts: string[];
+    labels: string[];
+    startIdx: number;
+    endIdx: number;
+    bg?: string;
+    style?: any;
+  }
+
+  const groupLogicalVerses = (song: Song): LogicalVerseGroup[] => {
+    const origVerses = Array.isArray(song.verses) ? song.verses : [];
+    const origLabels = Array.isArray(song.verseLabels) ? song.verseLabels : [];
+    const origBgs = Array.isArray((song as any).slideBackgrounds)
+      ? (song as any).slideBackgrounds
+      : undefined;
+    const origStyles = Array.isArray((song as any).slideStyles)
+      ? (song as any).slideStyles
+      : undefined;
+
+    const groups: LogicalVerseGroup[] = [];
+    const hasExplicitAnyLabel = origLabels.some(
+      (l) => typeof l === "string" && l.trim().length > 0,
+    );
+    const usesAyat = origLabels.some((l) => /^ayat\s+\d+/i.test(l || ""));
+    const usesBait = origLabels.some((l) => /^bait\s+\d+/i.test(l || ""));
+    let fallbackVerseNum = 0;
+
+    for (let i = 0; i < origVerses.length; i++) {
+      const txt = String(origVerses[i] ?? "");
+      const hasRawLabel = origLabels[i] !== undefined;
+      const rawLabel = hasRawLabel ? String(origLabels[i]).trim() : "";
+      const splitMatch = rawLabel.match(/^(.*?)\s*\((\d+)\/(\d+)\)\s*$/);
+
+      // Continuation of an existing (x/y) split group
+      if (splitMatch && groups.length > 0) {
+        const matchBase = splitMatch[1].trim();
+        const partNum = parseInt(splitMatch[2], 10);
+        const prevGroup = groups[groups.length - 1];
+        if (
+          partNum > 1 &&
+          !prevGroup.isTitle &&
+          prevGroup.baseLabel.toLowerCase() === matchBase.toLowerCase()
+        ) {
+          prevGroup.texts.push(txt);
+          prevGroup.labels.push(rawLabel);
+          prevGroup.endIdx = i;
+          continue;
+        }
+      }
+
+      // Legacy continuation slide with explicit empty label ""
+      if (
+        hasRawLabel &&
+        rawLabel === "" &&
+        hasExplicitAnyLabel &&
+        groups.length > 0 &&
+        !groups[groups.length - 1].isTitle
+      ) {
+        const prevGroup = groups[groups.length - 1];
+        prevGroup.texts.push(txt);
+        prevGroup.labels.push("");
+        prevGroup.endIdx = i;
+        continue;
+      }
+
+      const isTitle = isSongSplitTitleLabel(rawLabel, txt);
+      let baseLabel = splitMatch ? splitMatch[1].trim() : rawLabel;
+      if (!baseLabel) {
+        if (isTitle) {
+          baseLabel = "Judul";
+        } else if (/^(?:reff|reffrain|refrain|chorus)\b/i.test(txt.trim())) {
+          baseLabel = "Reff";
+        } else {
+          fallbackVerseNum++;
+          baseLabel = usesAyat
+            ? `Ayat ${fallbackVerseNum}`
+            : usesBait
+              ? `Bait ${fallbackVerseNum}`
+              : `Verse ${fallbackVerseNum}`;
+        }
+      }
+
+      groups.push({
+        baseLabel: stripSplitSuffix(baseLabel),
+        isTitle,
+        texts: [txt],
+        labels: [hasRawLabel ? rawLabel : baseLabel],
+        startIdx: i,
+        endIdx: i,
+        bg: origBgs?.[i],
+        style: origStyles?.[i],
+      });
+    }
+
+    return groups;
+  };
+
+  const applyAdminSlideSplit = (
+    targetParts: 1 | 2 | 3 | 4,
+    scope: "all" | "current",
+  ) => {
+    if (!selectedSong) {
+      showToast("Pilih lagu terlebih dahulu untuk mengatur split slide.", "warn");
+      return;
+    }
+    const isBible =
+      selectedSong.id.startsWith("bible-") ||
+      (selectedSong as any).type === "bible";
+    const isPresentation =
+      (selectedSong as any).type === "slide" ||
+      selectedSong.id.startsWith("pptx-");
+    if (isBible || isPresentation) {
+      showToast("Fitur split ini khusus untuk lagu (Ayat/Bait/Reff).", "warn");
+      return;
+    }
+
+    const origVerses = Array.isArray(selectedSong.verses)
+      ? selectedSong.verses
+      : [];
+    if (origVerses.length === 0) {
+      showToast("Lagu ini belum memiliki lirik slide.", "warn");
+      return;
+    }
+
+    const groups = groupLogicalVerses(selectedSong);
+    const activeOrigIdx =
+      previewSlide?.parentId === selectedSong.id
+        ? previewSlide.slideIdx ?? 0
+        : -1;
+    const activeGroupIdx =
+      activeOrigIdx >= 0
+        ? groups.findIndex(
+            (g) => activeOrigIdx >= g.startIdx && activeOrigIdx <= g.endIdx,
+          )
+        : -1;
+
+    if (scope === "current") {
+      if (activeGroupIdx === -1) {
+        showToast(
+          "Klik salah satu ayat pada lagu terlebih dahulu untuk mode 'Ayat Ini'.",
+          "warn",
+        );
+        return;
+      }
+      if (groups[activeGroupIdx].isTitle) {
+        showToast(
+          "Slide Judul tidak dipecah. Pilih ayat lagu terlebih dahulu.",
+          "warn",
+        );
+        return;
+      }
+    }
+
+    const hasBgs = Array.isArray((selectedSong as any).slideBackgrounds);
+    const hasStyles = Array.isArray((selectedSong as any).slideStyles);
+    const newVerses: string[] = [];
+    const newLabels: string[] = [];
+    const newBgs: (string | undefined)[] | undefined = hasBgs ? [] : undefined;
+    const newStyles: any[] | undefined = hasStyles ? [] : undefined;
+
+    let affectedGroups = 0;
+    let mappedPreviewIdx = 0;
+
+    groups.forEach((group, gIdx) => {
+      if (gIdx === activeGroupIdx) {
+        mappedPreviewIdx = newVerses.length;
+      }
+
+      const shouldTransform =
+        !group.isTitle && (scope === "all" || gIdx === activeGroupIdx);
+
+      if (!shouldTransform) {
+        group.texts.forEach((t, tIdx) => {
+          newVerses.push(t);
+          newLabels.push(group.labels[tIdx] ?? group.baseLabel);
+          if (newBgs) newBgs.push(group.bg);
+          if (newStyles) {
+            newStyles.push(group.style ? { ...group.style } : undefined);
+          }
+        });
+        return;
+      }
+
+      // First re-merge this group cleanly so re-splitting never double-splits
+      const mergedText = group.texts
+        .map((t) => String(t || "").trim())
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+
+      if (!mergedText) {
+        newVerses.push("");
+        newLabels.push(group.baseLabel);
+        if (newBgs) newBgs.push(group.bg);
+        if (newStyles) {
+          newStyles.push(group.style ? { ...group.style } : undefined);
+        }
+        return;
+      }
+
+      if (targetParts === 1) {
+        newVerses.push(mergedText);
+        newLabels.push(group.baseLabel);
+        if (newBgs) newBgs.push(group.bg);
+        if (newStyles) {
+          newStyles.push(group.style ? { ...group.style } : undefined);
+        }
+        if (group.texts.length > 1) affectedGroups++;
+      } else {
+        const parts = splitLyricIntoTargetParts(mergedText, targetParts);
+        if (parts.length > 1) affectedGroups++;
+        parts.forEach((partText, pIdx) => {
+          newVerses.push(partText);
+          newLabels.push(
+            parts.length > 1
+              ? `${group.baseLabel} (${pIdx + 1}/${parts.length})`
+              : group.baseLabel,
+          );
+          if (newBgs) newBgs.push(group.bg);
+          if (newStyles) {
+            newStyles.push(group.style ? { ...group.style } : undefined);
+          }
+        });
+      }
+    });
+
+    const updatedPatch: Record<string, any> = {
+      verses: newVerses,
+      verseLabels: newLabels,
+      ...(newBgs ? { slideBackgrounds: newBgs } : {}),
+      ...(newStyles ? { slideStyles: newStyles } : {}),
+    };
+    const updatedSong = { ...selectedSong, ...updatedPatch } as Song;
+    setSelectedSong(updatedSong);
+
+    const targetSongId = (selectedSong as any).songId;
+    const matchesSelected = (id?: string, songId?: string) =>
+      id === selectedSong.id ||
+      (Boolean(songId) && songId === selectedSong.id) ||
+      (Boolean(targetSongId) &&
+        (id === targetSongId || songId === targetSongId));
+
+    const newSched = schedule.map((s) =>
+      matchesSelected(s.id, s.songId) ? { ...s, ...updatedPatch } : s,
+    );
+    setSchedule(newSched);
+    localStorage.setItem("cp_last_schedule", JSON.stringify(newSched));
+
+    let libMatched = false;
+    const nextLib = librarySongs.map((ls) => {
+      if (matchesSelected(ls.id)) {
+        libMatched = true;
+        return { ...ls, ...updatedPatch, updatedAt: Date.now() };
+      }
+      return ls;
+    });
+    if (libMatched) {
+      setLibrarySongs(nextLib);
+      savePersistentSongs(currentAccountId, nextLib);
+      syncSongsToBackend(nextLib);
+    }
+
+    if (editingItem && matchesSelected(editingItem.id, editingItem.songId)) {
+      setEditingItem({ ...editingItem, ...updatedPatch });
+    }
+
+    const nextIdx = Math.min(Math.max(0, mappedPreviewIdx), newVerses.length - 1);
+    const sAny = selectedSong as any;
+    const nextSlideStyle = newStyles?.[nextIdx] || {};
+    const nextSlideBg =
+      newBgs?.[nextIdx] ||
+      nextSlideStyle.backgroundOverride ||
+      sAny.backgroundOverride;
+    const firstUpdatedSlide: Slide = {
+      content: newVerses[nextIdx],
+      title: selectedSong.title,
+      parentId: selectedSong.id,
+      slideIdx: nextIdx,
+      background: nextSlideBg || activeBackground,
+      backgroundOverride: nextSlideBg,
+      type: "lyrics",
+      textColor: nextSlideStyle.textColor ?? sAny.textColor,
+      fontSizeMode: nextSlideStyle.fontSizeMode ?? sAny.fontSizeMode,
+      fontSize: nextSlideStyle.fontSize ?? sAny.fontSize,
+      textAlign: nextSlideStyle.textAlign ?? sAny.textAlign,
+      textPosition: nextSlideStyle.textPosition ?? sAny.textPosition,
+      textBold: nextSlideStyle.textBold ?? sAny.textBold,
+      textItalic: nextSlideStyle.textItalic ?? sAny.textItalic,
+      textShadow: nextSlideStyle.textShadow ?? sAny.textShadow,
+      fontFamily: sAny.fontFamily,
+      textTransform: nextSlideStyle.textTransform ?? sAny.textTransform,
+      textTracking: sAny.textTracking,
+      textSpacing: sAny.textSpacing,
+      textWidth: sAny.textWidth,
+      textHeight: sAny.textHeight,
+      textOutline: sAny.textOutline,
+      textOutlineColor: sAny.textOutlineColor,
+      bgOpacity: nextSlideStyle.bgOpacity ?? sAny.bgOpacity,
+      bgBrightness: nextSlideStyle.bgBrightness ?? sAny.bgBrightness,
+      bgBlur: nextSlideStyle.bgBlur ?? sAny.bgBlur,
+      bgFit: nextSlideStyle.bgFit ?? sAny.bgFit,
+      bgScale: sAny.bgScale,
+      logoLeftUrl: nextSlideStyle.logoLeftUrl ?? sAny.logoLeftUrl,
+      logoRightUrl: nextSlideStyle.logoRightUrl ?? sAny.logoRightUrl,
+      logoUrl: nextSlideStyle.logoUrl ?? sAny.logoUrl,
+    };
+    setPreviewSlide(firstUpdatedSlide);
+    standbySlide.current = firstUpdatedSlide;
+    if (isLive && !masterOverride && previewSlide?.parentId === selectedSong.id) {
+      changeSlide(firstUpdatedSlide);
+    }
+
+    setShowSplitDropdown(false);
+    if (targetParts === 1) {
+      showToast(
+        affectedGroups > 0
+          ? `Berhasil menggabungkan kembali ${affectedGroups} ayat menjadi ${newVerses.length} slide.`
+          : "Seluruh ayat sudah dalam bentuk utuh (1 slide/ayat).",
+        affectedGroups > 0 ? "success" : "info",
+      );
+    } else {
+      showToast(
+        affectedGroups > 0
+          ? scope === "all"
+            ? `Semua ayat (${affectedGroups} bagian) dirapikan menjadi maks. ${targetParts} slide/ayat (total ${newVerses.length} slide).`
+            : `Ayat terpilih dirapikan menjadi ${targetParts} slide yang seimbang.`
+          : "Teks ayat terlalu pendek untuk dipecah lebih lanjut.",
+        affectedGroups > 0 ? "success" : "info",
+      );
     }
   };
 
@@ -5389,6 +5998,9 @@ export default function OperatorDashboard() {
                       onClick={() => {
                         setActiveMenu(null);
                         publishOperatorStatus(false, false, true);
+                        try {
+                          sessionStorage.removeItem("cp_operator_session");
+                        } catch {}
                         showToast(
                           `Sesi operator ${username} berhasil keluar`,
                           "info",
@@ -5411,6 +6023,9 @@ export default function OperatorDashboard() {
           <button
             onClick={() => {
               publishOperatorStatus(false, false, true);
+              try {
+                sessionStorage.removeItem("cp_operator_session");
+              } catch {}
               navigate("/");
             }}
             title="Klik untuk berpindah atau mengelola Akun Gereja"
@@ -6013,23 +6628,38 @@ export default function OperatorDashboard() {
                           const songsToAdd = librarySongs.filter((s) =>
                             selectedLibrarySongIds.includes(s.id),
                           );
-                          const newItems = songsToAdd.map((song) => ({
-                            id: Math.random().toString(36).substr(2, 9),
-                            songId: song.id,
-                            title: song.title,
-                            artist: song.artist || "Unknown",
-                            type: "song" as const,
-                            verses: [...song.verses],
-                            verseLabels: song.verseLabels
-                              ? [...song.verseLabels]
-                              : song.verses.map((_, i) => `Verse ${i + 1}`),
-                            backgroundImageOverride:
-                              (song as any).backgroundImageOverride || null,
-                            backgroundOverride:
-                              (song as any).backgroundOverride || null,
-                            bgType: (song as any).bgType || null,
-                            bgScale: (song as any).bgScale || null,
-                          }));
+                          const newItems = songsToAdd.map((song) => {
+                            const sAny = song as any;
+                            return {
+                              id: Math.random().toString(36).substr(2, 9),
+                              songId: song.id,
+                              title: song.title,
+                              artist: song.artist || "Unknown",
+                              type: "song" as const,
+                              verses: [...song.verses],
+                              verseLabels: song.verseLabels
+                                ? [...song.verseLabels]
+                                : song.verses.map((_, i) => `Verse ${i + 1}`),
+                              ...(song.pericopes ? { pericopes: song.pericopes } : {}),
+                              ...(sAny.slideBackgrounds
+                                ? { slideBackgrounds: [...sAny.slideBackgrounds] }
+                                : {}),
+                              ...(sAny.slideStyles
+                                ? { slideStyles: sAny.slideStyles.map((st: any) => (st ? { ...st } : undefined)) }
+                                : {}),
+                              ...(sAny.fontFamily ? { fontFamily: sAny.fontFamily } : {}),
+                              ...(sAny.fontSizeMode ? { fontSizeMode: sAny.fontSizeMode } : {}),
+                              ...(sAny.fontSize !== undefined ? { fontSize: sAny.fontSize } : {}),
+                              ...(sAny.textColor ? { textColor: sAny.textColor } : {}),
+                              ...(sAny.textAlign ? { textAlign: sAny.textAlign } : {}),
+                              backgroundImageOverride:
+                                sAny.backgroundImageOverride || null,
+                              backgroundOverride:
+                                sAny.backgroundOverride || null,
+                              bgType: sAny.bgType || null,
+                              bgScale: sAny.bgScale || null,
+                            };
+                          });
                           setSchedule([...schedule, ...newItems]);
                           setSelectedLibrarySongIds([]);
                           showToast(
@@ -6482,6 +7112,25 @@ export default function OperatorDashboard() {
                       : `Verse ${idx + 1}`;
                 const isTitleSlide = /^(?:judul|judul lagu|title|intro)$/i.test(rawLabel);
                 const isReffSlide = /^(reff|chorus|refrain)/i.test(rawLabel);
+                const activeItemMeta = selectedSong as any;
+                const slideStyle = activeItemMeta.slideStyles?.[idx];
+                const slideBg =
+                  activeItemMeta.slideBackgrounds?.[idx] ||
+                  slideStyle?.backgroundOverride ||
+                  activeItemMeta.backgroundOverride;
+                const slideBgFit =
+                  slideStyle?.bgFit || activeItemMeta.bgFit || "cover";
+                const slideTextColor =
+                  slideStyle?.textColor || activeItemMeta.textColor;
+                const keepCase =
+                  slideStyle?.textTransform === "none" ||
+                  activeItemMeta.textTransform === "none";
+                const hasVisibleText = Boolean(verse && verse.trim().length > 0);
+                const renderedSlideText = isBible
+                  ? `${bibleVerseNum}. ${verse}`.toUpperCase()
+                  : keepCase
+                    ? verse
+                    : verse.toUpperCase();
 
                 return (
                   <button
@@ -6499,19 +7148,49 @@ export default function OperatorDashboard() {
                     }
                     className={`aspect-video rounded-xl border flex flex-col p-3 text-center cursor-pointer shadow-lg transition-all relative group overflow-hidden ${isActive ? "bg-[#141417] border-[#f5cc00] ring-2 ring-[#f5cc00]/25" : isTitleSlide || isReffSlide ? "bg-[#09090b] border-[#cca000]/55 hover:border-[#f5cc00]" : "bg-[#09090b] border-[#27272a] hover:border-[#cca000]/65"}`}
                   >
+                    {slideBg && (
+                      <>
+                        <SafeBackgroundMedia
+                          url={slideBg}
+                          resolvedSrc={resolveMedia(slideBg)}
+                          isVideo={isVideo(slideBg)}
+                          autoPlayVideo={false}
+                          fallbackOnError={true}
+                          className="absolute inset-0 w-full h-full pointer-events-none"
+                          style={{
+                            objectFit: slideBgFit as any,
+                            opacity: 0.92,
+                          }}
+                        />
+                        {hasVisibleText && (
+                          <div className="absolute inset-0 bg-black/35 pointer-events-none" />
+                        )}
+                      </>
+                    )}
                     {slidePericopes && slidePericopes.length > 0 && (
-                      <div className="w-full mb-1 px-1.5 py-0.5 rounded bg-[#cca000]/15 border border-[#cca000]/45 text-[8px] font-black text-[#f5cc00] uppercase tracking-tight truncate shrink-0">
+                      <div className="relative z-10 w-full mb-1 px-1.5 py-0.5 rounded bg-[#cca000]/15 border border-[#cca000]/45 text-[8px] font-black text-[#f5cc00] uppercase tracking-tight truncate shrink-0">
                         Perikop: {slidePericopes.join(" • ")}
                       </div>
                     )}
-                    <div className="flex-1 flex items-center justify-center overflow-hidden w-full h-full">
-                      <p
-                        className={`${isTitleSlide ? "text-[11px] font-black tracking-wide" : "text-[10.5px] font-bold leading-snug"} whitespace-pre-line line-clamp-5 ${isActive ? "text-white" : isTitleSlide ? "text-[#f5cc00]" : "text-slate-200"}`}
-                      >
-                        {isBible ? `${bibleVerseNum}. ${verse}`.toUpperCase() : verse.toUpperCase()}
-                      </p>
+                    <div className="relative z-10 flex-1 flex items-center justify-center overflow-hidden w-full h-full">
+                      {hasVisibleText && (
+                        <p
+                          className={`${isTitleSlide ? "text-[11px] font-black tracking-wide" : "text-[10.5px] font-bold leading-snug"} whitespace-pre-line line-clamp-5 ${slideBg ? "drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]" : ""} ${slideTextColor ? "" : isActive ? "text-white" : isTitleSlide ? "text-[#f5cc00]" : "text-slate-200"}`}
+                          style={{
+                            ...(slideTextColor ? { color: slideTextColor } : {}),
+                            fontFamily: getSlideFontFamilyCss(
+                              resolveSlideFontFamily(
+                                globalFontFamily,
+                                activeItemMeta.fontFamily,
+                              ),
+                            ),
+                          }}
+                        >
+                          {renderedSlideText}
+                        </p>
+                      )}
                     </div>
-                    <div className="mt-2 h-5 flex items-center justify-between w-full select-none shrink-0">
+                    <div className="relative z-10 mt-2 h-5 flex items-center justify-between w-full select-none shrink-0">
                       {labels[idx] !== "" ? (
                         <span
                           className={`text-[8px] px-1.5 py-0.5 rounded font-black uppercase tracking-tighter shrink-0 ${
@@ -6519,14 +7198,14 @@ export default function OperatorDashboard() {
                               ? "bg-[#f5cc00] text-[#000000] border border-[#f5cc00]"
                               : isTitleSlide || isReffSlide
                                 ? "bg-[#cca000]/15 text-[#f5cc00] border border-[#cca000]/45"
-                                : "bg-[#000000] text-[#cca000] border border-[#27272a]"
+                                : "bg-[#000000]/80 text-[#cca000] border border-[#27272a]"
                           }`}
                         >
                           {rawLabel}
                         </span>
                       ) : (
                         <span
-                          className={`text-[8px] px-1.5 py-0.5 rounded font-black uppercase tracking-tighter shrink-0 ${isActive ? "bg-[#f5cc00] text-[#000000] border border-[#f5cc00]" : "bg-[#000000] text-slate-400 border border-[#27272a]"}`}
+                          className={`text-[8px] px-1.5 py-0.5 rounded font-black uppercase tracking-tighter shrink-0 ${isActive ? "bg-[#f5cc00] text-[#000000] border border-[#f5cc00]" : "bg-[#000000]/80 text-slate-400 border border-[#27272a]"}`}
                         >
                           {isBible ? `Ayat ${bibleVerseNum} (Pecah)` : "Verse (Split)"}
                         </span>
@@ -6874,10 +7553,10 @@ export default function OperatorDashboard() {
                     const textBold = slide.textBold !== false;
                     const textItalic = slide.textItalic || false;
                     const textShadow = slide.textShadow !== false;
-                    const fontFamilyValue =
-                      globalFontFamily !== "Default"
-                        ? globalFontFamily
-                        : slide.fontFamily || "Sans / Inter";
+                    const fontFamilyValue = resolveSlideFontFamily(
+                      globalFontFamily,
+                      slide.fontFamily,
+                    );
                     const textTransformValue =
                       globalTextTransform !== "Default"
                         ? globalTextTransform
@@ -6905,17 +7584,9 @@ export default function OperatorDashboard() {
                     const weightClass = textBold ? "font-bold" : "font-normal";
                     const italicClass = textItalic ? "italic" : "not-italic";
 
-                    // Fonts Mapping
-                    const fontMapping: { [key: string]: string } = {
-                      Cinzel: "font-cinzel",
-                      "Space Grotesk": "font-space",
-                      Outfit: "font-outfit",
-                      "Playfair Display": "font-playfair",
-                      "JetBrains Mono": "font-mono",
-                      "Sans / Inter": "font-sans",
-                    };
-                    const fontClass =
-                      fontMapping[fontFamilyValue] || "font-sans";
+                    const fontClass = getSlideFontClass(fontFamilyValue);
+                    const fontFamilyCss =
+                      getSlideFontFamilyCss(fontFamilyValue);
 
                     // Trackings Mapping
                     const trackingMapping: { [key: string]: string } = {
@@ -6999,61 +7670,28 @@ export default function OperatorDashboard() {
                     const scaleMultiplier = globalFontSizeScale / 100;
 
                     const textContent = slide?.content || "";
-                    const charCount = textContent.length;
-                    const lineCount = textContent.split("\n").length;
-
-                    let baseAutoCqw = 5.6; // Default starting auto cqw size (which scales nicely)
-
-                    if (slide?.type === "lyrics") {
-                      if (charCount > 300 || lineCount > 7) {
-                        baseAutoCqw = 2.4;
-                      } else if (charCount > 180 || lineCount > 5) {
-                        baseAutoCqw = 3.2;
-                      } else if (charCount > 100 || lineCount > 4) {
-                        baseAutoCqw = 3.9;
-                      } else if (charCount > 50 || lineCount > 3) {
-                        baseAutoCqw = 4.6;
-                      }
-                    } else if (slide?.type === "scripture") {
-                      if (charCount > 305 || lineCount > 7) {
-                        baseAutoCqw = 2.2;
-                      } else if (charCount > 180 || lineCount > 5) {
-                        baseAutoCqw = 3.0;
-                      } else if (charCount > 100 || lineCount > 4) {
-                        baseAutoCqw = 3.8;
-                      } else if (charCount > 50 || lineCount > 3) {
-                        baseAutoCqw = 4.5;
-                      }
-                    } else if (slide?.type === "announcement") {
-                      if (charCount > 300 || lineCount > 7) {
-                        baseAutoCqw = 2.4;
-                      } else if (charCount > 180 || lineCount > 5) {
-                        baseAutoCqw = 3.2;
-                      } else if (charCount > 100 || lineCount > 4) {
-                        baseAutoCqw = 3.9;
-                      } else if (charCount > 50 || lineCount > 3) {
-                        baseAutoCqw = 4.6;
-                      }
-                    }
-
-                    if (lowerThirdMode) {
-                      if (charCount > 120 || lineCount > 3) {
-                        baseAutoCqw = 1.3;
-                      } else if (charCount > 60 || lineCount > 2) {
-                        baseAutoCqw = 1.7;
-                      } else {
-                        baseAutoCqw = 2.1;
-                      }
-                    }
+                    const baseAutoCqw = computeAutoSlideFontCqw({
+                      content: textContent,
+                      slideType: slide?.type,
+                      boxWidthPct: (slide as any)?.textWidth,
+                      boxHeightPct: (slide as any)?.textHeight,
+                      lowerThirdMode,
+                      fontFamily: fontFamilyValue,
+                      textTransform: textTransformValue,
+                      textTracking: textTrackingValue,
+                      textSpacing: textSpacingValue,
+                      textBold,
+                    });
 
                     const customStyle = {
                       color: textColor,
                       textShadow: shadowValue,
+                      fontFamily: fontFamilyCss,
                       fontSize:
                         fontSizeMode === "manual"
                           ? `calc(${fontSize / 19.2}cqw * ${scaleMultiplier})`
                           : `calc(${baseAutoCqw}cqw * ${scaleMultiplier})`,
-                      lineHeight: "1.25",
+                      lineHeight: "1.24",
                     };
 
                     const textClass = isLight ? "text-zinc-900" : "text-white";
@@ -7228,14 +7866,15 @@ export default function OperatorDashboard() {
                                         isLight && !lowerThirdMode
                                           ? "#1e3a8a"
                                           : "#60a5fa",
+                                      fontFamily: fontFamilyCss,
                                       ...(lowerThirdMode
                                         ? { fontSize: "6px" }
                                         : {}),
                                     }}
                                     className={
                                       lowerThirdMode
-                                        ? "text-[5px] font-black uppercase tracking-wider text-blue-400 mt-0.5"
-                                        : "text-[6px] font-black mt-1 uppercase tracking-wider"
+                                        ? `text-[5px] font-black uppercase tracking-wider text-blue-400 mt-0.5 ${fontClass}`
+                                        : `text-[6px] font-black mt-1 uppercase tracking-wider ${fontClass}`
                                     }
                                   >
                                     {slide.title}
@@ -7368,6 +8007,120 @@ export default function OperatorDashboard() {
               >
                 Clear
               </button>
+              <div className="relative">
+                <button
+                  onClick={() => {
+                    if (!selectedSong) {
+                      showToast(
+                        "Pilih lagu terlebih dahulu untuk mengatur split slide.",
+                        "warn",
+                      );
+                      return;
+                    }
+                    const isBible =
+                      selectedSong.id.startsWith("bible-") ||
+                      (selectedSong as any).type === "bible";
+                    const isPresentation =
+                      (selectedSong as any).type === "slide" ||
+                      selectedSong.id.startsWith("pptx-");
+                    if (isBible || isPresentation) {
+                      showToast(
+                        "Fitur split ini khusus untuk lagu (Ayat/Bait/Reff).",
+                        "warn",
+                      );
+                      return;
+                    }
+                    setShowSplitDropdown((prev) => !prev);
+                  }}
+                  title="Atur pembagian slide lagu (maks. 4 slide per ayat)"
+                  className={`w-full py-3 px-1.5 border rounded-lg text-[10px] font-black uppercase tracking-widest transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                    showSplitDropdown
+                      ? "bg-[#141417] text-[#f5cc00] border-[#f5cc00] shadow-[0_0_14px_rgba(245,204,0,0.22)]"
+                      : selectedSong &&
+                          !(
+                            selectedSong.id.startsWith("bible-") ||
+                            (selectedSong as any).type === "bible" ||
+                            (selectedSong as any).type === "slide" ||
+                            selectedSong.id.startsWith("pptx-")
+                          )
+                        ? "bg-[#000000] text-[#f5cc00] border-[#cca000]/55 hover:bg-[#141417] hover:border-[#f5cc00]"
+                        : "bg-[#000000] text-slate-400 border-[#27272a] hover:border-[#cca000]/45 hover:text-slate-200"
+                  }`}
+                >
+                  <Scissors className="w-3 h-3 shrink-0" />
+                  <span className="truncate">Split Slide</span>
+                </button>
+
+                {showSplitDropdown && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-[90]"
+                      onClick={() => setShowSplitDropdown(false)}
+                    />
+                    <div className="absolute right-0 bottom-full mb-2 w-60 bg-[#09090b]/95 backdrop-blur-xl border border-[#27272a] rounded-xl shadow-2xl p-2.5 z-[100] text-left">
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-[10px] font-black text-[#f5cc00] uppercase tracking-widest">
+                          Split Slide Lagu
+                        </span>
+                        <span className="text-[8px] font-bold text-slate-400 uppercase tracking-wider">
+                          Maks 4
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-1 p-0.5 bg-[#000000] border border-[#27272a] rounded-lg mb-2">
+                        <button
+                          type="button"
+                          onClick={() => setSplitScope("all")}
+                          className={`py-1.5 rounded-md text-[9px] font-black uppercase tracking-wider transition-all cursor-pointer ${
+                            splitScope === "all"
+                              ? "bg-[#f5cc00] text-[#000000]"
+                              : "text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          Semua Ayat
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSplitScope("current")}
+                          className={`py-1.5 rounded-md text-[9px] font-black uppercase tracking-wider transition-all cursor-pointer ${
+                            splitScope === "current"
+                              ? "bg-[#f5cc00] text-[#000000]"
+                              : "text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          Ayat Ini
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-4 gap-1 mb-2">
+                        {([1, 2, 3, 4] as const).map((parts) => (
+                          <button
+                            key={parts}
+                            type="button"
+                            onClick={() =>
+                              applyAdminSlideSplit(parts, splitScope)
+                            }
+                            className={`py-2 rounded-lg border text-[10px] font-black transition-all cursor-pointer flex flex-col items-center justify-center ${
+                              parts === 1
+                                ? "bg-[#000000] border-[#27272a] text-slate-300 hover:border-[#cca000]/65 hover:text-[#f5cc00]"
+                                : "bg-[#141417] border-[#cca000]/45 text-[#f5cc00] hover:bg-[#f5cc00] hover:text-[#000000] hover:border-[#f5cc00]"
+                            }`}
+                          >
+                            <span>{parts}</span>
+                            <span className="text-[7px] uppercase tracking-tight opacity-80">
+                              {parts === 1 ? "Utuh" : "Slide"}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+
+                      <p className="text-[9px] text-slate-400 leading-snug">
+                        Pilih jumlah slide per ayat. Sistem merapikan baris, angka ayat & tanda baca secara otomatis.
+                      </p>
+                    </div>
+                  </>
+                )}
+              </div>
             </div>
 
             <div className="mt-auto pt-4 flex flex-col gap-2 relative">
@@ -7668,7 +8421,7 @@ export default function OperatorDashboard() {
                 <div className="flex items-center gap-1.5 py-0.5">
                   {/* Font Dropdown (Combobox style) */}
                   <select
-                    value={editingItem.fontFamily || "Sans / Inter"}
+                    value={editingItem.fontFamily || DEFAULT_SLIDE_FONT_FAMILY}
                     onChange={(e) =>
                       setEditingItem({
                         ...editingItem,
@@ -7677,8 +8430,8 @@ export default function OperatorDashboard() {
                     }
                     className="bg-[#000000] border border-[#27272a] text-[11px] font-semibold text-slate-100 rounded-md px-2 py-0.5 hover:bg-[#141417]/60 focus:outline-none focus:border-[#f5cc00] cursor-pointer w-32"
                   >
-                    <option value="Sans / Inter">Inter / Default</option>
-                    <option value="Tahoma">Tahoma</option>
+                    <option value="Tahoma">Tahoma (Default)</option>
+                    <option value="Sans / Inter">Sans / Inter</option>
                     <option value="Cinzel">Cinzel</option>
                     <option value="Space Grotesk">Space Grotesk</option>
                     <option value="Outfit">Outfit</option>
@@ -7956,7 +8709,7 @@ export default function OperatorDashboard() {
                     onClick={() => {
                       setEditingItem({
                         ...editingItem,
-                        fontFamily: "Sans / Inter",
+                        fontFamily: DEFAULT_SLIDE_FONT_FAMILY,
                         textColor: "#ffffff",
                         fontSizeMode: "auto",
                         fontSize: 60,
@@ -8308,10 +9061,29 @@ export default function OperatorDashboard() {
                                   newLabels[editorPreviewIdx - 1];
                                 newLabels[editorPreviewIdx - 1] = lTemp;
 
+                                const bgArr = Array.isArray((editingItem as any).slideBackgrounds)
+                                  ? [...(editingItem as any).slideBackgrounds]
+                                  : undefined;
+                                if (bgArr) {
+                                  const bTemp = bgArr[editorPreviewIdx];
+                                  bgArr[editorPreviewIdx] = bgArr[editorPreviewIdx - 1];
+                                  bgArr[editorPreviewIdx - 1] = bTemp;
+                                }
+                                const stArr = Array.isArray((editingItem as any).slideStyles)
+                                  ? [...(editingItem as any).slideStyles]
+                                  : undefined;
+                                if (stArr) {
+                                  const sTemp = stArr[editorPreviewIdx];
+                                  stArr[editorPreviewIdx] = stArr[editorPreviewIdx - 1];
+                                  stArr[editorPreviewIdx - 1] = sTemp;
+                                }
+
                                 setEditingItem({
                                   ...editingItem,
                                   verses: newVerses,
                                   verseLabels: newLabels,
+                                  ...(bgArr ? { slideBackgrounds: bgArr } : {}),
+                                  ...(stArr ? { slideStyles: stArr } : {}),
                                 });
                                 setEditorPreviewIdx(editorPreviewIdx - 1);
                               }}
@@ -8345,10 +9117,29 @@ export default function OperatorDashboard() {
                                   newLabels[editorPreviewIdx + 1];
                                 newLabels[editorPreviewIdx + 1] = lTemp;
 
+                                const bgArr = Array.isArray((editingItem as any).slideBackgrounds)
+                                  ? [...(editingItem as any).slideBackgrounds]
+                                  : undefined;
+                                if (bgArr) {
+                                  const bTemp = bgArr[editorPreviewIdx];
+                                  bgArr[editorPreviewIdx] = bgArr[editorPreviewIdx + 1];
+                                  bgArr[editorPreviewIdx + 1] = bTemp;
+                                }
+                                const stArr = Array.isArray((editingItem as any).slideStyles)
+                                  ? [...(editingItem as any).slideStyles]
+                                  : undefined;
+                                if (stArr) {
+                                  const sTemp = stArr[editorPreviewIdx];
+                                  stArr[editorPreviewIdx] = stArr[editorPreviewIdx + 1];
+                                  stArr[editorPreviewIdx + 1] = sTemp;
+                                }
+
                                 setEditingItem({
                                   ...editingItem,
                                   verses: newVerses,
                                   verseLabels: newLabels,
+                                  ...(bgArr ? { slideBackgrounds: bgArr } : {}),
+                                  ...(stArr ? { slideStyles: stArr } : {}),
                                 });
                                 setEditorPreviewIdx(editorPreviewIdx + 1);
                               }}
@@ -9257,7 +10048,10 @@ export default function OperatorDashboard() {
                             Font Family:
                           </label>
                           <select
-                            value={editingItem.fontFamily || "Sans / Inter"}
+                            value={
+                              editingItem.fontFamily ||
+                              DEFAULT_SLIDE_FONT_FAMILY
+                            }
                             onChange={(e) =>
                               setEditingItem({
                                 ...editingItem,
@@ -9266,11 +10060,11 @@ export default function OperatorDashboard() {
                             }
                             className="bg-[#000000] border border-[#27272a] focus:border-[#f5cc00] text-[11px] font-semibold text-slate-100 rounded-lg w-full p-2 outline-none"
                           >
-                            <option value="Sans / Inter">
-                              Sans-Serif (Default Inter)
-                            </option>
                             <option value="Tahoma">
-                              Tahoma (Classic Windows)
+                              Tahoma (Default Lagu & Alkitab)
+                            </option>
+                            <option value="Sans / Inter">
+                              Sans-Serif (Inter)
                             </option>
                             <option value="Cinzel">
                               Cinzel (Classic Serif)
@@ -10693,22 +11487,13 @@ export default function OperatorDashboard() {
                           return list.length > 0 ? list.join(", ") : undefined;
                         })();
 
-                        // Fonts Mapping
-                        const fontMapping: { [key: string]: string } = {
-                          Cinzel: "font-cinzel",
-                          "Space Grotesk": "font-space",
-                          Outfit: "font-outfit",
-                          "Playfair Display": "font-playfair",
-                          "JetBrains Mono": "font-mono",
-                          "Sans / Inter": "font-sans",
-                          Tahoma: "font-sans",
-                        };
-                        const activeFontFamily =
-                          globalFontFamily !== "Default"
-                            ? globalFontFamily
-                            : editingItem.fontFamily || "Sans / Inter";
-                        const fontClass =
-                          fontMapping[activeFontFamily] || "font-sans";
+                        const activeFontFamily = resolveSlideFontFamily(
+                          globalFontFamily,
+                          editingItem.fontFamily,
+                        );
+                        const fontClass = getSlideFontClass(activeFontFamily);
+                        const fontFamilyCss =
+                          getSlideFontFamilyCss(activeFontFamily);
 
                         // Trackings Mapping
                         const trackingMapping = {
@@ -10753,65 +11538,34 @@ export default function OperatorDashboard() {
                           editingItem.verses[editorPreviewIdx] ||
                           editingItem.verses[0] ||
                           "CONTENT";
-                        const charCount = textContent.length;
-                        const lineCount = textContent.split("\n").length;
-
-                        let baseAutoCqw = 5.6; // Default starting auto cqw size (which scales nicely)
-
-                        if (editingItem.type === "lyrics") {
-                          if (charCount > 300 || lineCount > 7) {
-                            baseAutoCqw = 2.4;
-                          } else if (charCount > 180 || lineCount > 5) {
-                            baseAutoCqw = 3.2;
-                          } else if (charCount > 100 || lineCount > 4) {
-                            baseAutoCqw = 3.9;
-                          } else if (charCount > 50 || lineCount > 3) {
-                            baseAutoCqw = 4.6;
-                          }
-                        } else if (editingItem.type === "scripture") {
-                          if (charCount > 305 || lineCount > 7) {
-                            baseAutoCqw = 2.2;
-                          } else if (charCount > 180 || lineCount > 5) {
-                            baseAutoCqw = 3.0;
-                          } else if (charCount > 100 || lineCount > 4) {
-                            baseAutoCqw = 3.8;
-                          } else if (charCount > 50 || lineCount > 3) {
-                            baseAutoCqw = 4.5;
-                          }
-                        } else if (editingItem.type === "announcement") {
-                          if (charCount > 300 || lineCount > 7) {
-                            baseAutoCqw = 2.4;
-                          } else if (charCount > 180 || lineCount > 5) {
-                            baseAutoCqw = 3.2;
-                          } else if (charCount > 100 || lineCount > 4) {
-                            baseAutoCqw = 3.9;
-                          } else if (charCount > 50 || lineCount > 3) {
-                            baseAutoCqw = 4.6;
-                          }
-                        }
-
-                        if (lowerThirdMode) {
-                          if (charCount > 120 || lineCount > 3) {
-                            baseAutoCqw = 1.3;
-                          } else if (charCount > 60 || lineCount > 2) {
-                            baseAutoCqw = 1.7;
-                          } else {
-                            baseAutoCqw = 2.1;
-                          }
-                        }
+                        const editorSlideType =
+                          editingItem.id?.startsWith("bible-") ||
+                          editingItem.type === "bible" ||
+                          editingItem.type === "scripture"
+                            ? "scripture"
+                            : "lyrics";
+                        const baseAutoCqw = computeAutoSlideFontCqw({
+                          content: textContent,
+                          slideType: editorSlideType,
+                          boxWidthPct: (editingItem as any)?.textWidth,
+                          boxHeightPct: (editingItem as any)?.textHeight,
+                          lowerThirdMode,
+                          fontFamily: activeFontFamily,
+                          textTransform: activeTextTransform,
+                          textTracking: editingItem.textTracking || "normal",
+                          textSpacing: editingItem.textSpacing || "normal",
+                          textBold,
+                        });
 
                         const customStyle = {
                           color: textColor,
                           textShadow: shadowValue,
-                          fontFamily:
-                            activeFontFamily === "Tahoma"
-                              ? "Tahoma, Arial, sans-serif"
-                              : undefined,
+                          fontFamily: fontFamilyCss,
                           fontSize:
                             fontSizeMode === "manual"
                               ? `calc(${fontSize / 19.2}cqw * ${scaleMultiplier})`
                               : `calc(${baseAutoCqw}cqw * ${scaleMultiplier})`,
-                          lineHeight: "1.25",
+                          lineHeight: "1.24",
                         };
 
                         const bgGradient = isLight
@@ -12708,7 +13462,10 @@ export default function OperatorDashboard() {
                       className="w-full bg-[#09090b] border border-[#27272a] rounded-lg px-3 py-1.5 text-slate-100 text-xs font-sans outline-none focus:border-[#f5cc00] transition-all cursor-pointer"
                     >
                       <option value="Default">
-                        Gunakan Sesuai Tema Lagu (Default)
+                        Gunakan Default (Tahoma untuk Lagu & Alkitab)
+                      </option>
+                      <option value="Tahoma">
+                        Tahoma (Klasik Jelas Proyektor)
                       </option>
                       <option value="Sans / Inter">
                         Inter (Sans-Serif Elegan)
@@ -14006,6 +14763,9 @@ export default function OperatorDashboard() {
                       onConfirm: () => {
                         setShowAccountModal(false);
                         publishOperatorStatus(false, false, true);
+                        try {
+                          sessionStorage.removeItem("cp_operator_session");
+                        } catch {}
                         showToast(`Sesi ${username} telah ditutup.`, "info");
                         setTimeout(() => navigate("/"), 600);
                       },

@@ -2,7 +2,7 @@
   "name": "Church Presenter",
   "short_name": "Church Presenter",
   "description": "Aplikasi Presentasi Ibadah & LCD Proyektor",
-  "start_url": "/operator",
+  "start_url": "/",
   "display": "standalone",
   "background_color": "#09090b",
   "theme_color": "#f5cc00",
@@ -28,7 +28,7 @@
   ],
   "file_handlers": [
     {
-      "action": "/operator",
+      "action": "/",
       "accept": {
         "application/x-church-presenter": [".chr"]
       },

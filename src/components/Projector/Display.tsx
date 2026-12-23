@@ -16,6 +16,12 @@ import {
 import { CameraFeed } from "../CameraFeed";
 import { hasNodeBackend } from "../../lib/backendEnv";
 import {
+  computeAutoSlideFontCqw,
+  getSlideFontClass,
+  getSlideFontFamilyCss,
+  resolveSlideFontFamily,
+} from "../../lib/autoTextFit";
+import {
   inferMediaMime,
   isColorBackground,
   isVideoExtension,
@@ -1263,7 +1269,10 @@ export default function ProjectorDisplay() {
   const textItalic = currentSlide.textItalic || false;
   const textShadow = currentSlide.textShadow !== false; // default true
   
-  const fontFamilyValue = globalFontFamily !== "Default" ? globalFontFamily : (currentSlide.fontFamily || "Sans / Inter");
+  const fontFamilyValue = resolveSlideFontFamily(
+    globalFontFamily,
+    currentSlide.fontFamily,
+  );
   const textTransformValue = globalTextTransform !== "Default" ? globalTextTransform : (currentSlide.textTransform || "uppercase");
   const textTrackingValue = currentSlide.textTracking || "normal";
   const textSpacingValue = currentSlide.textSpacing || "normal";
@@ -1280,16 +1289,8 @@ export default function ProjectorDisplay() {
   const italicClass = textItalic ? "italic" : "not-italic";
   const transformClass = textTransformValue === "none" ? "normal-case" : textTransformValue === "lower-case" ? "lowercase" : textTransformValue === "capitalize" ? "capitalize" : "uppercase";
 
-  // Fonts Mapping
-  const fontMapping: { [key: string]: string } = {
-    "Cinzel": "font-cinzel",
-    "Space Grotesk": "font-space",
-    "Outfit": "font-outfit",
-    "Playfair Display": "font-playfair",
-    "JetBrains Mono": "font-mono",
-    "Sans / Inter": "font-sans",
-  };
-  const fontClass = fontMapping[fontFamilyValue] || "font-sans";
+  const fontClass = getSlideFontClass(fontFamilyValue);
+  const fontFamilyCss = getSlideFontFamilyCss(fontFamilyValue);
 
   // Trackings Mapping
   const trackingMapping: { [key: string]: string } = {
@@ -1346,60 +1347,27 @@ export default function ProjectorDisplay() {
   const scaleMultiplier = globalFontSizeScale / 100;
 
   const textContent = currentSlide.content || "";
-  const charCount = textContent.length;
-  const lineCount = textContent.split("\n").length;
-
-  let baseAutoCqw = 5.6; // Default starting auto cqw size (which scales nicely)
-
-  if (currentSlide.type === 'lyrics') {
-    if (charCount > 300 || lineCount > 7) {
-      baseAutoCqw = 2.4;
-    } else if (charCount > 180 || lineCount > 5) {
-      baseAutoCqw = 3.2;
-    } else if (charCount > 100 || lineCount > 4) {
-      baseAutoCqw = 3.9;
-    } else if (charCount > 50 || lineCount > 3) {
-      baseAutoCqw = 4.6;
-    }
-  } else if (currentSlide.type === 'scripture') {
-    if (charCount > 305 || lineCount > 7) {
-      baseAutoCqw = 2.2;
-    } else if (charCount > 180 || lineCount > 5) {
-      baseAutoCqw = 3.0;
-    } else if (charCount > 100 || lineCount > 4) {
-      baseAutoCqw = 3.8;
-    } else if (charCount > 50 || lineCount > 3) {
-      baseAutoCqw = 4.5;
-    }
-  } else if (currentSlide.type === 'announcement') {
-    if (charCount > 300 || lineCount > 7) {
-      baseAutoCqw = 2.4;
-    } else if (charCount > 180 || lineCount > 5) {
-      baseAutoCqw = 3.2;
-    } else if (charCount > 100 || lineCount > 4) {
-      baseAutoCqw = 3.9;
-    } else if (charCount > 50 || lineCount > 3) {
-      baseAutoCqw = 4.6;
-    }
-  }
-
-  if (lowerThirdMode) {
-    if (charCount > 120 || lineCount > 3) {
-      baseAutoCqw = 1.3;
-    } else if (charCount > 60 || lineCount > 2) {
-      baseAutoCqw = 1.7;
-    } else {
-      baseAutoCqw = 2.1;
-    }
-  }
+  const baseAutoCqw = computeAutoSlideFontCqw({
+    content: textContent,
+    slideType: currentSlide.type,
+    boxWidthPct: textWidth,
+    boxHeightPct: textHeight,
+    lowerThirdMode,
+    fontFamily: fontFamilyValue,
+    textTransform: textTransformValue,
+    textTracking: textTrackingValue,
+    textSpacing: textSpacingValue,
+    textBold,
+  });
 
   const customStyle = {
     color: textColor,
     textShadow: shadowValue || undefined,
+    fontFamily: fontFamilyCss,
     fontSize: fontSizeMode === "manual"
       ? `calc(${fontSize / 19.2}cqw * ${scaleMultiplier})`
       : `calc(${baseAutoCqw}cqw * ${scaleMultiplier})`,
-    lineHeight: "1.25"
+    lineHeight: "1.24"
   };
 
   const motionProps = getSlideTransitionMotion(
@@ -1684,6 +1652,7 @@ export default function ProjectorDisplay() {
                       <p 
                         style={{
                           color: isLight && !lowerThirdMode && !shouldUseCameraBackground ? '#1e3a8a' : '#60a5fa',
+                          fontFamily: fontFamilyCss,
                           textShadow: isLight && !lowerThirdMode && !shouldUseCameraBackground ? '0 1px 2px rgba(255,255,255,0.8)' : '0 2px 8px rgba(0,0,0,0.95)',
                           ...(lowerThirdMode ? { fontSize: '14px' } : {})
                         }}

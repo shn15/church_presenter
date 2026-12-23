@@ -39,6 +39,7 @@ import {
   setItemAccount
 } from "../lib/accountManager";
 import { hasNodeBackend } from "../lib/backendEnv";
+import { setPendingLaunchFile } from "../lib/pendingFileLaunch";
 
 export default function Gateway() {
   const navigate = useNavigate();
@@ -115,6 +116,26 @@ export default function Gateway() {
     };
     window.addEventListener("cp-theme-change", onThemeChange);
     window.addEventListener("storage", onStorageTheme);
+    if (typeof window !== "undefined") {
+      const launchQueue = (window as any).launchQueue;
+      if (launchQueue && typeof launchQueue.setConsumer === "function") {
+        try {
+          launchQueue.setConsumer(async (launchParams: any) => {
+            const files = launchParams?.files;
+            if (!Array.isArray(files) || files.length === 0) return;
+            for (const handle of files) {
+              if (handle && typeof handle.getFile === "function") {
+                const file: File = await handle.getFile();
+                setPendingLaunchFile(file);
+                setShowPinForm(true);
+                break;
+              }
+            }
+          });
+        } catch {}
+      }
+    }
+
     return () => {
       window.removeEventListener("cp-theme-change", onThemeChange);
       window.removeEventListener("storage", onStorageTheme);
@@ -128,6 +149,9 @@ export default function Gateway() {
     
     if (pin === targetPin || pin === activeAccount.password) {
       setHasPinError(false);
+      try {
+        sessionStorage.setItem("cp_operator_session", activeAccount.id);
+      } catch {}
       if (autoExtend) {
         await openProjectorExtendWindow(activeAccount.id);
       }
@@ -185,12 +209,18 @@ export default function Gateway() {
     if (!selectedAccForSwitch) return;
     setSwitchError("");
 
-    if (
-      !selectedAccForSwitch.password ||
-      switchPassword === selectedAccForSwitch.password ||
-      switchPassword === selectedAccForSwitch.operatorPin ||
-      switchPassword === "1234"
-    ) {
+    const targetPin =
+      getItemAccount("operator_pin", selectedAccForSwitch.id) ||
+      selectedAccForSwitch.operatorPin ||
+      "";
+    const hasStoredPassword = Boolean(selectedAccForSwitch.password);
+    const hasStoredPin = Boolean(targetPin);
+    const isValid =
+      (hasStoredPassword && switchPassword === selectedAccForSwitch.password) ||
+      (hasStoredPin && switchPassword === targetPin) ||
+      (!hasStoredPassword && !hasStoredPin);
+
+    if (isValid) {
       setActiveAccountId(selectedAccForSwitch.id);
       setActiveAccountState(selectedAccForSwitch);
       setSelectedAccForSwitch(null);

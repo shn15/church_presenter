@@ -47,6 +47,26 @@ export interface Slide {
   textTop?: number;
 }
 
+export interface SlideStyleOverride {
+  backgroundOverride?: string;
+  bgFit?: 'cover' | 'contain' | 'fill';
+  bgOpacity?: number;
+  bgBrightness?: number;
+  bgBlur?: number;
+  textColor?: string;
+  textAlign?: 'left' | 'center' | 'right';
+  textPosition?: 'top' | 'center' | 'bottom';
+  textBold?: boolean;
+  textItalic?: boolean;
+  textShadow?: boolean;
+  textTransform?: 'uppercase' | 'none';
+  fontSize?: number;
+  fontSizeMode?: 'auto' | 'manual';
+  logoLeftUrl?: string;
+  logoRightUrl?: string;
+  logoUrl?: string;
+}
+
 export interface Song {
   id: string;
   title: string;
@@ -54,6 +74,8 @@ export interface Song {
   verses: string[];
   verseLabels?: string[];
   pericopes?: Record<number, string[]>;
+  slideBackgrounds?: (string | undefined)[];
+  slideStyles?: (SlideStyleOverride | undefined)[];
   
   // Custom Styling
   textColor?: string;
@@ -101,6 +123,8 @@ export interface ScheduleItem {
   verses: string[];
   verseLabels?: string[];
   pericopes?: Record<number, string[]>;
+  slideBackgrounds?: (string | undefined)[];
+  slideStyles?: (SlideStyleOverride | undefined)[];
 
   // Custom Styling
   textColor?: string;
