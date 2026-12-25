@@ -1,0 +1,501 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted server-managed administrator role marker.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Non-PII cloud workspace profile for a Church Presenter user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "churchName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["operator", "admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "displayName", "churchName", "role", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII document owned exclusively by the authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "email", "createdAt", "updatedAt"]
+    },
+    "ChurchAccount": {
+      "title": "ChurchAccount",
+      "description": "Operator profile / local church workspace account stored under the cloud owner.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "operatorPin": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "avatarColor": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "username", "operatorPin", "createdAt", "updatedAt"]
+    },
+    "SongDocument": {
+      "title": "SongDocument",
+      "description": "Custom worship song lyrics and slide styling metadata.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "accountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "artist": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "verses": {
+          "type": "array",
+          "description": "Bounded list of lyric slides (max 80)."
+        },
+        "verseLabels": {
+          "type": "array",
+          "description": "Bounded list of slide labels (max 80)."
+        },
+        "slideBackgrounds": {
+          "type": "array",
+          "description": "Bounded list of per-slide background URLs (max 80, no base64)."
+        },
+        "style": {
+          "type": "object",
+          "description": "Map of song styling preferences (font, alignment, opacity, etc.)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "accountId", "title", "verses", "createdAt", "updatedAt"]
+    },
+    "PresentationDocument": {
+      "title": "PresentationDocument",
+      "description": "Imported or created presentation slide deck metadata and text slides.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "accountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "artist": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "verses": {
+          "type": "array",
+          "description": "Bounded list of presentation slide texts (max 100)."
+        },
+        "verseLabels": {
+          "type": "array",
+          "description": "Bounded list of slide labels (max 100)."
+        },
+        "slideBackgrounds": {
+          "type": "array",
+          "description": "Bounded list of per-slide background URLs (max 100, no base64)."
+        },
+        "style": {
+          "type": "object",
+          "description": "Map of presentation styling metadata."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "accountId", "title", "verses", "createdAt", "updatedAt"]
+    },
+    "ScheduleHeader": {
+      "title": "ScheduleHeader",
+      "description": "Metadata header for a saved worship service schedule.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "accountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "itemCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "accountId", "title", "itemCount", "createdAt", "updatedAt"]
+    },
+    "ScheduleItemDoc": {
+      "title": "ScheduleItemDoc",
+      "description": "Single item inside a worship schedule subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "accountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderIndex": {
+          "type": "number"
+        },
+        "itemType": {
+          "type": "string",
+          "enum": ["song", "bible", "media", "slide"]
+        },
+        "songId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "artist": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "verses": {
+          "type": "array",
+          "description": "Bounded list of slide texts (max 100)."
+        },
+        "verseLabels": {
+          "type": "array",
+          "description": "Bounded list of slide labels (max 100)."
+        },
+        "slideBackgrounds": {
+          "type": "array",
+          "description": "Bounded list of background URLs (max 100, no base64)."
+        },
+        "style": {
+          "type": "object",
+          "description": "Map of item styling overrides."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "accountId", "orderIndex", "itemType", "title", "verses", "createdAt", "updatedAt"]
+    },
+    "CustomBibleMeta": {
+      "title": "CustomBibleMeta",
+      "description": "Metadata for an imported custom Bible translation.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "accountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "bookNames": {
+          "type": "array",
+          "description": "Bounded list of book names (max 80)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "accountId", "name", "createdAt", "updatedAt"]
+    },
+    "CustomBibleChapter": {
+      "title": "CustomBibleChapter",
+      "description": "Individual Bible chapter stored in a subcollection to respect Firestore 1MB doc limit.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "book": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "chapter": {
+          "type": "number"
+        },
+        "verses": {
+          "type": "array",
+          "description": "Bounded list of verses in the chapter (max 200)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "book", "chapter", "verses", "createdAt", "updatedAt"]
+    },
+    "BackgroundAsset": {
+      "title": "BackgroundAsset",
+      "description": "Metadata pointer for an image or video background (file stored in Cloud Storage or external URL, never raw base64).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "accountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "pattern": "^(https?://|/).+"
+        },
+        "mediaKind": {
+          "type": "string",
+          "enum": ["image", "video"]
+        },
+        "source": {
+          "type": "string",
+          "enum": ["url", "storage", "folder"]
+        },
+        "storagePath": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "accountId", "name", "url", "mediaKind", "source", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Server-managed administrator role records."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Non-PII cloud workspace profile owned by userId."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated private PII document (email) owned exclusively by userId."
+    },
+    "/users/{userId}/churchAccounts/{accountId}": {
+      "schema": { "$ref": "#/entities/ChurchAccount" },
+      "description": "Church operator sub-accounts belonging to userId."
+    },
+    "/users/{userId}/songs/{songId}": {
+      "schema": { "$ref": "#/entities/SongDocument" },
+      "description": "Custom song library documents belonging to userId."
+    },
+    "/users/{userId}/presentations/{presentationId}": {
+      "schema": { "$ref": "#/entities/PresentationDocument" },
+      "description": "Saved presentation deck documents belonging to userId."
+    },
+    "/users/{userId}/schedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/ScheduleHeader" },
+      "description": "Saved worship schedule header documents belonging to userId."
+    },
+    "/users/{userId}/schedules/{scheduleId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/ScheduleItemDoc" },
+      "description": "Individual worship schedule item documents inside a schedule."
+    },
+    "/users/{userId}/customBibles/{bibleId}": {
+      "schema": { "$ref": "#/entities/CustomBibleMeta" },
+      "description": "Custom Bible translation metadata belonging to userId."
+    },
+    "/users/{userId}/customBibles/{bibleId}/chapters/{chapterKey}": {
+      "schema": { "$ref": "#/entities/CustomBibleChapter" },
+      "description": "Individual chapters of a custom Bible translation."
+    },
+    "/users/{userId}/backgrounds/{bgId}": {
+      "schema": { "$ref": "#/entities/BackgroundAsset" },
+      "description": "Background image/video metadata URLs and Storage references."
+    }
+  }
+}

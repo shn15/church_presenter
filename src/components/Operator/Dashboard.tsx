@@ -12,7 +12,24 @@ import { useSocket } from "../../hooks/useSocket";
 import { Slide, Song, ScheduleItem, CustomBible } from "../../types";
 import { useNavigate } from "react-router-dom";
 import { getPublicUrl, openProjectorExtendWindow } from "../../lib/projectorUtils";
-import { getActiveAccount, getItemAccount } from "../../lib/accountManager";
+import { getActiveAccount, getItemAccount, getAccounts, saveAccounts } from "../../lib/accountManager";
+import { useFirebaseAuth } from "../../contexts/FirebaseAuthContext";
+import { isQuotaExceededError, firebaseConfig } from "../../lib/firebase";
+import {
+  deleteCloudBackgroundAsset,
+  loadCloudActiveSchedule,
+  loadCloudBackgroundAssets,
+  loadCloudChurchAccounts,
+  loadCloudCustomBiblesMeta,
+  loadCloudPresentations,
+  loadCloudSongs,
+  pushAllLocalDataToCloud,
+  sanitizeCloudId,
+  saveCloudBackgroundAsset,
+  saveCloudSchedule,
+  saveCloudSongs,
+  uploadBackgroundFileToStorage,
+} from "../../lib/firebaseSync";
 import {
   DEFAULT_SLIDE_FONT_FAMILY,
   computeAutoSlideFontCqw,
@@ -86,6 +103,9 @@ import {
   CheckCircle2,
   Info,
   X,
+  Cloud,
+  CloudUpload,
+  CloudDownload,
 } from "lucide-react";
 import {
   CameraFeed,
@@ -629,7 +649,10 @@ export default function OperatorDashboard() {
     for (let k = idx; k >= 0; k--) {
       const lbl = labels[k];
       if (lbl) {
-        return lbl.replace("Ayat ", "");
+        return lbl
+          .replace(/^Ayat\s+/i, "")
+          .replace(/\s*\(\d+\/\d+\)\s*$/, "")
+          .trim();
       }
     }
     return `${idx + 1}`;
@@ -685,6 +708,19 @@ export default function OperatorDashboard() {
   // Active Account reference
   const currentAccount = getActiveAccount();
   const currentAccountId = currentAccount.id;
+  const {
+    user: firebaseUser,
+    authReady: firebaseAuthReady,
+    signingIn: cloudSigningIn,
+    signInWithGoogle,
+    signOutCloud,
+  } = useFirebaseAuth();
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const [cloudLastSync, setCloudLastSync] = useState<string>("");
+  const cloudHydratedRef = useRef<string>("");
+  const cloudBgDocMapRef = useRef<Record<string, { id: string; storagePath?: string }>>({});
+  const cloudSongTimerRef = useRef<number | null>(null);
+  const cloudSchedTimerRef = useRef<number | null>(null);
 
   const {
     socket,
@@ -1201,20 +1237,51 @@ export default function OperatorDashboard() {
         });
 
         const localObjectUrl = URL.createObjectURL(persistentBlob);
-        blobCacheRef.current.set(targetPath, {
+        let resolvedBgRef = targetPath;
+        let cloudUploaded = false;
+
+        // If authenticated with Google, try uploading binary to Firebase Storage and saving metadata to Firestore
+        if (firebaseUser?.emailVerified) {
+          try {
+            const uploaded = await uploadBackgroundFileToStorage(firebaseUser.uid, file);
+            resolvedBgRef = uploaded.url;
+            const savedMeta = await saveCloudBackgroundAsset(firebaseUser.uid, currentAccountId, {
+              name: file.name,
+              url: uploaded.url,
+              mediaKind: uploaded.mediaKind,
+              source: "storage",
+              storagePath: uploaded.storagePath,
+            });
+            if (savedMeta) {
+              cloudBgDocMapRef.current[uploaded.url] = {
+                id: savedMeta.id,
+                storagePath: savedMeta.storagePath,
+              };
+            }
+            cloudUploaded = true;
+          } catch (storageErr) {
+            console.warn("Firebase Storage upload unavailable, keeping local copy:", storageErr);
+          }
+        }
+
+        blobCacheRef.current.set(resolvedBgRef, {
           url: localObjectUrl,
-          sig: `${targetPath}|${persistentBlob.size}|${Date.now()}|${isVid ? "v" : "i"}`,
+          sig: `${resolvedBgRef}|${persistentBlob.size}|${Date.now()}|${isVid ? "v" : "i"}`,
         });
         newMappings[targetPath] = localObjectUrl;
+        newMappings[resolvedBgRef] = localObjectUrl;
         newMappings[filename] = localObjectUrl;
         newMappings[`/backgrounds/${filename}`] = localObjectUrl;
         newMappings[`/local-media/${filename}`] = localObjectUrl;
 
         if (isVid) {
-          newVideoKeys.push(targetPath, filename, localObjectUrl);
-          newVideos.push(targetPath);
+          newVideoKeys.push(resolvedBgRef, targetPath, filename, localObjectUrl);
+          newVideos.push(resolvedBgRef);
         } else {
-          newImages.push(targetPath);
+          newImages.push(resolvedBgRef);
+        }
+        if (cloudUploaded) {
+          (files[i] as any).__cloudUploaded = true;
         }
       }
 
@@ -1252,10 +1319,15 @@ export default function OperatorDashboard() {
         setActiveBackground(lastSelected);
       }
 
+      const anyCloud = files.some((f) => Boolean((f as any).__cloudUploaded));
       showToast(
-        serverUrls.length > 0
-          ? `${files.length} media disimpan langsung ke folder backgrounds/`
-          : `${files.length} media berhasil ditambahkan ke folder penyimpanan`,
+        anyCloud
+          ? `${files.length} media diunggah ke Cloud Storage & metadata disimpan ke Firestore.`
+          : serverUrls.length > 0
+            ? `${files.length} media disimpan langsung ke folder backgrounds/`
+            : firebaseUser?.emailVerified
+              ? `${files.length} media disimpan lokal (Cloud Storage belum aktif / tidak terjangkau).`
+              : `${files.length} media berhasil ditambahkan ke folder penyimpanan`,
         "success",
       );
     } catch (err) {
@@ -3750,6 +3822,191 @@ export default function OperatorDashboard() {
     }
   }, [customBibles, isInitialLoadCompleted, currentAccountId]);
 
+  const showCloudQuotaError = useCallback((err: unknown) => {
+    if (isQuotaExceededError(err)) {
+      showToast(
+        `Kuota harian Firestore habis (reset tengah malam waktu Pacific). Detail: console.firebase.google.com/project/${firebaseConfig.projectId}`,
+        "error",
+      );
+      return true;
+    }
+    return false;
+  }, [showToast]);
+
+  const handlePullFromCloud = useCallback(
+    async (silent = false) => {
+      if (!firebaseUser?.emailVerified) {
+        if (!silent) showToast("Silakan login Google terlebih dahulu untuk sinkronisasi Cloud.", "warn");
+        return;
+      }
+      setCloudBusy(true);
+      try {
+        const uid = firebaseUser.uid;
+        const [cloudAccs, cloudSongs, cloudPres, cloudSched, cloudBibles, cloudBgs] =
+          await Promise.all([
+            loadCloudChurchAccounts(uid),
+            loadCloudSongs(uid, currentAccountId),
+            loadCloudPresentations(uid, currentAccountId),
+            loadCloudActiveSchedule(uid, currentAccountId),
+            loadCloudCustomBiblesMeta(uid, currentAccountId),
+            loadCloudBackgroundAssets(uid, currentAccountId),
+          ]);
+
+        if (cloudAccs.length > 0) {
+          saveAccounts(cloudAccs);
+        }
+        if (cloudSongs.length > 0) {
+          const normalized = cloudSongs.map((s) => ensureSongTitleAndVerseSlides(s));
+          setLibrarySongs((prev) => {
+            const byId = new Map(normalized.map((s) => [s.id, s]));
+            const localOnly = prev.filter(
+              (s) => s && !byId.has(sanitizeCloudId(s.id, "song")) && !byId.has(s.id) && !s.id.startsWith("mock-"),
+            );
+            return [...normalized, ...localOnly];
+          });
+        }
+        if (cloudPres.length > 0) {
+          setLibraryPresentations((prev) => {
+            const byId = new Map(cloudPres.map((p) => [p.id, p]));
+            const localOnly = prev.filter(
+              (p) => p && !byId.has(sanitizeCloudId(p.id, "pres")) && !byId.has(p.id),
+            );
+            return [...cloudPres, ...localOnly];
+          });
+        }
+        if (cloudSched.length > 0) {
+          setSchedule(cloudSched);
+        }
+        if (cloudBibles.length > 0) {
+          setCustomBibles((prev) => {
+            const ids = new Set(prev.map((b) => b.id));
+            const added = cloudBibles.filter((b) => !ids.has(b.id));
+            return added.length > 0 ? [...prev, ...added] : prev;
+          });
+        }
+        if (cloudBgs.length > 0) {
+          const nextMap: Record<string, { id: string; storagePath?: string }> = {
+            ...cloudBgDocMapRef.current,
+          };
+          const imgs: string[] = [];
+          const vids: string[] = [];
+          cloudBgs.forEach((bg) => {
+            nextMap[bg.url] = { id: bg.id, storagePath: bg.storagePath };
+            if (bg.mediaKind === "video") vids.push(bg.url);
+            else imgs.push(bg.url);
+          });
+          cloudBgDocMapRef.current = nextMap;
+          if (imgs.length > 0) {
+            setCustomBackgrounds((prev) => Array.from(new Set([...imgs, ...prev])));
+          }
+          if (vids.length > 0) {
+            setCustomVideoBackgrounds((prev) => Array.from(new Set([...vids, ...prev])));
+          }
+        }
+        setCloudLastSync(new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }));
+        if (!silent) {
+          showToast(
+            `Berhasil menarik data Cloud (${cloudSongs.length} lagu, ${cloudSched.length} jadwal, ${cloudBgs.length} background).`,
+            "success",
+          );
+        }
+      } catch (err) {
+        if (!showCloudQuotaError(err) && !silent) {
+          showToast("Gagal menarik data dari Firestore.", "error");
+        }
+      } finally {
+        setCloudBusy(false);
+      }
+    },
+    [firebaseUser, currentAccountId, showToast, showCloudQuotaError],
+  );
+
+  const handlePushToCloud = useCallback(async () => {
+    if (!firebaseUser?.emailVerified) {
+      showToast("Silakan login Google terlebih dahulu untuk mencadangkan ke Cloud.", "warn");
+      return;
+    }
+    setCloudBusy(true);
+    try {
+      const result = await pushAllLocalDataToCloud(firebaseUser, currentAccountId, {
+        accounts: getAccounts(),
+        songs: librarySongs,
+        presentations: libraryPresentations,
+        schedule,
+        customBibles,
+        imageBackgrounds: customBackgrounds,
+        videoBackgrounds: customVideoBackgrounds,
+      });
+      setCloudLastSync(new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }));
+      showToast(
+        `Tersimpan ke Firestore: ${result.songs} lagu, ${result.scheduleItems} jadwal, ${result.backgrounds} metadata background.`,
+        "success",
+      );
+    } catch (err) {
+      if (!showCloudQuotaError(err)) {
+        showToast("Gagal menyimpan data ke Firestore.", "error");
+      }
+    } finally {
+      setCloudBusy(false);
+    }
+  }, [
+    firebaseUser,
+    currentAccountId,
+    librarySongs,
+    libraryPresentations,
+    schedule,
+    customBibles,
+    customBackgrounds,
+    customVideoBackgrounds,
+    showToast,
+    showCloudQuotaError,
+  ]);
+
+  // One-shot cloud hydration when authenticated with verified Google account
+  useEffect(() => {
+    if (!firebaseAuthReady || !firebaseUser?.emailVerified || !isInitialLoadCompleted) return;
+    const key = `${firebaseUser.uid}:${currentAccountId}`;
+    if (cloudHydratedRef.current === key) return;
+    cloudHydratedRef.current = key;
+    handlePullFromCloud(true);
+  }, [firebaseAuthReady, firebaseUser, isInitialLoadCompleted, currentAccountId, handlePullFromCloud]);
+
+  // Quota-efficient debounced auto-sync for song library changes
+  useEffect(() => {
+    if (!firebaseAuthReady || !firebaseUser?.emailVerified || !isInitialLoadCompleted) return;
+    const key = `${firebaseUser.uid}:${currentAccountId}`;
+    if (cloudHydratedRef.current !== key || librarySongs.length === 0) return;
+    if (cloudSongTimerRef.current) window.clearTimeout(cloudSongTimerRef.current);
+    cloudSongTimerRef.current = window.setTimeout(() => {
+      saveCloudSongs(firebaseUser.uid, currentAccountId, librarySongs)
+        .then(() => {
+          setCloudLastSync(new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }));
+        })
+        .catch((err) => showCloudQuotaError(err));
+    }, 3000);
+    return () => {
+      if (cloudSongTimerRef.current) window.clearTimeout(cloudSongTimerRef.current);
+    };
+  }, [librarySongs, firebaseAuthReady, firebaseUser, isInitialLoadCompleted, currentAccountId, showCloudQuotaError]);
+
+  // Quota-efficient debounced auto-sync for active schedule changes
+  useEffect(() => {
+    if (!firebaseAuthReady || !firebaseUser?.emailVerified || !isInitialLoadCompleted) return;
+    const key = `${firebaseUser.uid}:${currentAccountId}`;
+    if (cloudHydratedRef.current !== key) return;
+    if (cloudSchedTimerRef.current) window.clearTimeout(cloudSchedTimerRef.current);
+    cloudSchedTimerRef.current = window.setTimeout(() => {
+      saveCloudSchedule(firebaseUser.uid, currentAccountId, schedule)
+        .then(() => {
+          setCloudLastSync(new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }));
+        })
+        .catch((err) => showCloudQuotaError(err));
+    }, 2500);
+    return () => {
+      if (cloudSchedTimerRef.current) window.clearTimeout(cloudSchedTimerRef.current);
+    };
+  }, [schedule, firebaseAuthReady, firebaseUser, isInitialLoadCompleted, currentAccountId, showCloudQuotaError]);
+
   useEffect(() => {
     const timer = setTimeout(() => {
       const chapter = parseInt(chapterInput);
@@ -5045,7 +5302,10 @@ export default function OperatorDashboard() {
     style?: any;
   }
 
-  const groupLogicalVerses = (song: Song): LogicalVerseGroup[] => {
+  const groupLogicalVerses = (
+    song: Song,
+    isBibleItem = false,
+  ): LogicalVerseGroup[] => {
     const origVerses = Array.isArray(song.verses) ? song.verses : [];
     const origLabels = Array.isArray(song.verseLabels) ? song.verseLabels : [];
     const origBgs = Array.isArray((song as any).slideBackgrounds)
@@ -5059,8 +5319,10 @@ export default function OperatorDashboard() {
     const hasExplicitAnyLabel = origLabels.some(
       (l) => typeof l === "string" && l.trim().length > 0,
     );
-    const usesAyat = origLabels.some((l) => /^ayat\s+\d+/i.test(l || ""));
-    const usesBait = origLabels.some((l) => /^bait\s+\d+/i.test(l || ""));
+    const usesAyat =
+      isBibleItem || origLabels.some((l) => /^ayat\s+\d+/i.test(l || ""));
+    const usesBait =
+      !isBibleItem && origLabels.some((l) => /^bait\s+\d+/i.test(l || ""));
     let fallbackVerseNum = 0;
 
     for (let i = 0; i < origVerses.length; i++) {
@@ -5101,12 +5363,15 @@ export default function OperatorDashboard() {
         continue;
       }
 
-      const isTitle = isSongSplitTitleLabel(rawLabel, txt);
+      const isTitle = isBibleItem ? false : isSongSplitTitleLabel(rawLabel, txt);
       let baseLabel = splitMatch ? splitMatch[1].trim() : rawLabel;
       if (!baseLabel) {
         if (isTitle) {
           baseLabel = "Judul";
-        } else if (/^(?:reff|reffrain|refrain|chorus)\b/i.test(txt.trim())) {
+        } else if (
+          !isBibleItem &&
+          /^(?:reff|reffrain|refrain|chorus)\b/i.test(txt.trim())
+        ) {
           baseLabel = "Reff";
         } else {
           fallbackVerseNum++;
@@ -5138,7 +5403,10 @@ export default function OperatorDashboard() {
     scope: "all" | "current",
   ) => {
     if (!selectedSong) {
-      showToast("Pilih lagu terlebih dahulu untuk mengatur split slide.", "warn");
+      showToast(
+        "Pilih lagu atau ayat Alkitab terlebih dahulu untuk mengatur split slide.",
+        "warn",
+      );
       return;
     }
     const isBible =
@@ -5147,8 +5415,11 @@ export default function OperatorDashboard() {
     const isPresentation =
       (selectedSong as any).type === "slide" ||
       selectedSong.id.startsWith("pptx-");
-    if (isBible || isPresentation) {
-      showToast("Fitur split ini khusus untuk lagu (Ayat/Bait/Reff).", "warn");
+    if (isPresentation) {
+      showToast(
+        "Fitur split ini khusus untuk lagu dan ayat Alkitab.",
+        "warn",
+      );
       return;
     }
 
@@ -5156,11 +5427,16 @@ export default function OperatorDashboard() {
       ? selectedSong.verses
       : [];
     if (origVerses.length === 0) {
-      showToast("Lagu ini belum memiliki lirik slide.", "warn");
+      showToast(
+        isBible
+          ? "Bagian Alkitab ini belum memiliki ayat."
+          : "Lagu ini belum memiliki lirik slide.",
+        "warn",
+      );
       return;
     }
 
-    const groups = groupLogicalVerses(selectedSong);
+    const groups = groupLogicalVerses(selectedSong, isBible);
     const activeOrigIdx =
       previewSlide?.parentId === selectedSong.id
         ? previewSlide.slideIdx ?? 0
@@ -5175,14 +5451,16 @@ export default function OperatorDashboard() {
     if (scope === "current") {
       if (activeGroupIdx === -1) {
         showToast(
-          "Klik salah satu ayat pada lagu terlebih dahulu untuk mode 'Ayat Ini'.",
+          isBible
+            ? "Klik salah satu ayat Alkitab terlebih dahulu untuk mode 'Ayat Ini'."
+            : "Klik salah satu ayat pada lagu terlebih dahulu untuk mode 'Ayat Ini'.",
           "warn",
         );
         return;
       }
       if (groups[activeGroupIdx].isTitle) {
         showToast(
-          "Slide Judul tidak dipecah. Pilih ayat lagu terlebih dahulu.",
+          "Slide Judul tidak dipecah. Pilih ayat terlebih dahulu.",
           "warn",
         );
         return;
@@ -5223,7 +5501,8 @@ export default function OperatorDashboard() {
       const mergedText = group.texts
         .map((t) => String(t || "").trim())
         .filter(Boolean)
-        .join("\n")
+        .join(isBible ? " " : "\n")
+        .replace(isBible ? /\s+/g : /$^/g, isBible ? " " : "")
         .trim();
 
       if (!mergedText) {
@@ -5309,14 +5588,21 @@ export default function OperatorDashboard() {
       newBgs?.[nextIdx] ||
       nextSlideStyle.backgroundOverride ||
       sAny.backgroundOverride;
+    const nextBibleNum = isBible
+      ? getBibleVerseLabel(newLabels, nextIdx)
+      : "";
     const firstUpdatedSlide: Slide = {
-      content: newVerses[nextIdx],
-      title: selectedSong.title,
+      content: isBible
+        ? `${nextBibleNum}. ${newVerses[nextIdx]}`
+        : newVerses[nextIdx],
+      title: isBible
+        ? `${selectedSong.title.split(":")[0]}:${nextBibleNum}`
+        : selectedSong.title,
       parentId: selectedSong.id,
       slideIdx: nextIdx,
       background: nextSlideBg || activeBackground,
       backgroundOverride: nextSlideBg,
-      type: "lyrics",
+      type: isBible ? "scripture" : "lyrics",
       textColor: nextSlideStyle.textColor ?? sAny.textColor,
       fontSizeMode: nextSlideStyle.fontSizeMode ?? sAny.fontSizeMode,
       fontSize: nextSlideStyle.fontSize ?? sAny.fontSize,
@@ -8012,34 +8298,29 @@ export default function OperatorDashboard() {
                   onClick={() => {
                     if (!selectedSong) {
                       showToast(
-                        "Pilih lagu terlebih dahulu untuk mengatur split slide.",
+                        "Pilih lagu atau ayat Alkitab terlebih dahulu untuk mengatur split slide.",
                         "warn",
                       );
                       return;
                     }
-                    const isBible =
-                      selectedSong.id.startsWith("bible-") ||
-                      (selectedSong as any).type === "bible";
                     const isPresentation =
                       (selectedSong as any).type === "slide" ||
                       selectedSong.id.startsWith("pptx-");
-                    if (isBible || isPresentation) {
+                    if (isPresentation) {
                       showToast(
-                        "Fitur split ini khusus untuk lagu (Ayat/Bait/Reff).",
+                        "Fitur split ini khusus untuk lagu dan ayat Alkitab.",
                         "warn",
                       );
                       return;
                     }
                     setShowSplitDropdown((prev) => !prev);
                   }}
-                  title="Atur pembagian slide lagu (maks. 4 slide per ayat)"
+                  title="Atur pembagian slide lagu & Alkitab (maks. 4 slide per ayat)"
                   className={`w-full py-3 px-1.5 border rounded-lg text-[10px] font-black uppercase tracking-widest transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                     showSplitDropdown
                       ? "bg-[#141417] text-[#f5cc00] border-[#f5cc00] shadow-[0_0_14px_rgba(245,204,0,0.22)]"
                       : selectedSong &&
                           !(
-                            selectedSong.id.startsWith("bible-") ||
-                            (selectedSong as any).type === "bible" ||
                             (selectedSong as any).type === "slide" ||
                             selectedSong.id.startsWith("pptx-")
                           )
@@ -8060,10 +8341,10 @@ export default function OperatorDashboard() {
                     <div className="absolute right-0 bottom-full mb-2 w-60 bg-[#09090b]/95 backdrop-blur-xl border border-[#27272a] rounded-xl shadow-2xl p-2.5 z-[100] text-left">
                       <div className="flex items-center justify-between mb-2">
                         <span className="text-[10px] font-black text-[#f5cc00] uppercase tracking-widest">
-                          Split Slide Lagu
+                          Split Slide
                         </span>
                         <span className="text-[8px] font-bold text-slate-400 uppercase tracking-wider">
-                          Maks 4
+                          Lagu & Alkitab
                         </span>
                       </div>
 
@@ -8115,7 +8396,7 @@ export default function OperatorDashboard() {
                       </div>
 
                       <p className="text-[9px] text-slate-400 leading-snug">
-                        Pilih jumlah slide per ayat. Sistem merapikan baris, angka ayat & tanda baca secara otomatis.
+                        Berlaku untuk lagu & Alkitab (maks. 4 slide per ayat). Sistem merapikan baris, nomor ayat & tanda baca secara otomatis.
                       </p>
                     </div>
                   </>
@@ -14713,6 +14994,71 @@ export default function OperatorDashboard() {
                     </div>
                   </div>
 
+                  {/* Cloud Database (Firestore & Storage) */}
+                  <div className="bg-[#000000] border border-[#27272a] p-4 rounded-2xl space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Cloud
+                          className={`w-4 h-4 shrink-0 ${firebaseUser ? "text-emerald-400" : "text-[#f5cc00]"}`}
+                        />
+                        <div className="min-w-0">
+                          <span className="text-[10px] text-[#cca000] font-black tracking-wider uppercase block leading-none">
+                            Database Cloud (Firestore)
+                          </span>
+                          <span className="text-[9px] text-slate-400 mt-0.5 block truncate">
+                            {firebaseUser
+                              ? `${firebaseUser.email || firebaseUser.displayName || "Terhubung"}${cloudLastSync ? ` • Sinkron ${cloudLastSync}` : ""}`
+                              : "Login Google untuk mencadangkan data lintas perangkat"}
+                          </span>
+                        </div>
+                      </div>
+                      {firebaseUser ? (
+                        <button
+                          type="button"
+                          onClick={() => signOutCloud()}
+                          className="px-2.5 py-1.5 bg-rose-500/10 hover:bg-rose-600/80 border border-rose-500/30 text-rose-300 hover:text-white rounded-lg text-[9px] font-bold uppercase tracking-wider cursor-pointer shrink-0"
+                        >
+                          Keluar
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={cloudSigningIn}
+                          onClick={() => signInWithGoogle()}
+                          className="px-3 py-1.5 bg-[#f5cc00] hover:bg-[#ffd60a] text-[#000000] rounded-lg text-[9px] font-black uppercase tracking-wider cursor-pointer shrink-0 disabled:opacity-60"
+                        >
+                          {cloudSigningIn ? "Menghubungkan..." : "Login Google"}
+                        </button>
+                      )}
+                    </div>
+
+                    {firebaseUser && (
+                      <div className="grid grid-cols-2 gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={cloudBusy}
+                          onClick={handlePushToCloud}
+                          className="py-2 px-2.5 bg-[#141417] hover:bg-[#f5cc00] border border-[#cca000]/45 text-[#f5cc00] hover:text-[#000000] rounded-lg text-[9.5px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-60"
+                        >
+                          <CloudUpload className="w-3.5 h-3.5" />
+                          {cloudBusy ? "Menyimpan..." : "Simpan ke Cloud"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={cloudBusy}
+                          onClick={() => handlePullFromCloud(false)}
+                          className="py-2 px-2.5 bg-[#09090b] hover:bg-[#141417] border border-[#27272a] hover:border-[#cca000]/45 text-slate-200 rounded-lg text-[9.5px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-60"
+                        >
+                          <CloudDownload className="w-3.5 h-3.5 text-[#cca000]" />
+                          Tarik dari Cloud
+                        </button>
+                      </div>
+                    )}
+                    <p className="text-[8.5px] text-slate-500 leading-relaxed">
+                      Lagu, jadwal, akun, metadata Alkitab & daftar URL background disimpan di Firestore. File gambar/video fisik diunggah ke Cloud Storage (jika aktif) atau disimpan lokal di perangkat.
+                    </p>
+                  </div>
+
                   {/* Metadata / Session details */}
                   <div className="bg-[#000000] border border-[#27272a] p-3.5 rounded-xl text-[10px] space-y-1.5 font-bold">
                     <span className="text-[#cca000] uppercase tracking-widest text-[9px] block mb-1">
@@ -15058,6 +15404,22 @@ export default function OperatorDashboard() {
                                       fetch(`/api/local-backgrounds?file=${encodeURIComponent(cleanPath || bg)}`, {
                                         method: "DELETE",
                                       }).catch(() => {});
+                                    }
+
+                                    if (firebaseUser?.emailVerified) {
+                                      const cloudMeta = cloudBgDocMapRef.current[bg];
+                                      const docId =
+                                        cloudMeta?.id ||
+                                        sanitizeCloudId(
+                                          `${isVid ? "video" : "image"}_${decodeURIComponent(bg.split("?")[0].split("/").pop() || "bg")}`,
+                                          "bg",
+                                        );
+                                      deleteCloudBackgroundAsset(
+                                        firebaseUser.uid,
+                                        docId,
+                                        cloudMeta?.storagePath,
+                                      ).catch(() => {});
+                                      if (cloudMeta) delete cloudBgDocMapRef.current[bg];
                                     }
 
                                     showToast("Media berhasil dihapus", "info");

@@ -23,7 +23,10 @@ import {
   Trash2,
   Sparkles,
   Sun,
-  Moon
+  Moon,
+  Cloud,
+  Loader2,
+  LogOut
 } from "lucide-react";
 import { getUiTheme, setUiTheme, UiTheme, UI_THEME_STORAGE_KEY } from "../lib/themeManager";
 import { openProjectorExtendWindow } from "../lib/projectorUtils";
@@ -40,9 +43,19 @@ import {
 } from "../lib/accountManager";
 import { hasNodeBackend } from "../lib/backendEnv";
 import { setPendingLaunchFile } from "../lib/pendingFileLaunch";
+import { useFirebaseAuth } from "../contexts/FirebaseAuthContext";
+import { loadCloudChurchAccounts, saveCloudChurchAccounts } from "../lib/firebaseSync";
 
 export default function Gateway() {
   const navigate = useNavigate();
+  const {
+    user: firebaseUser,
+    authReady,
+    signingIn: cloudSigningIn,
+    authError: cloudAuthError,
+    signInWithGoogle,
+    signOutCloud,
+  } = useFirebaseAuth();
 
   // UI Theme state synchronized across tabs/screens
   const [uiTheme, setUiThemeState] = useState<UiTheme>(() => getUiTheme());
@@ -50,6 +63,7 @@ export default function Gateway() {
   // State for accounts
   const [accounts, setAccounts] = useState<UserAccount[]>([]);
   const [activeAccount, setActiveAccountState] = useState<UserAccount>(() => getActiveAccount());
+  const [cloudSyncedOnce, setCloudSyncedOnce] = useState(false);
 
   // State for operator PIN validation
   const [pin, setPin] = useState("");
@@ -141,6 +155,37 @@ export default function Gateway() {
       window.removeEventListener("storage", onStorageTheme);
     };
   }, []);
+
+  // Sync church accounts from Firestore once signed in with verified Google account
+  useEffect(() => {
+    if (!authReady || !firebaseUser?.emailVerified || cloudSyncedOnce) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const cloudAccs = await loadCloudChurchAccounts(firebaseUser.uid);
+        if (cancelled) return;
+        if (cloudAccs.length > 0) {
+          setAccounts(cloudAccs);
+          saveAccounts(cloudAccs);
+          const currId = getActiveAccount().id;
+          const nextActive = cloudAccs.find((a) => a.id === currId) || cloudAccs[0];
+          setActiveAccountId(nextActive.id);
+          setActiveAccountState(nextActive);
+        } else {
+          const localAccs = getAccounts();
+          if (localAccs.length > 0) {
+            await saveCloudChurchAccounts(firebaseUser.uid, localAccs);
+          }
+        }
+        setCloudSyncedOnce(true);
+      } catch (err) {
+        console.warn("Cloud account hydration skipped:", err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, firebaseUser, cloudSyncedOnce]);
 
   // Handle Operator Login with Active Account's Operator PIN
   const handleOperatorAccess = async (e: React.FormEvent) => {
@@ -406,6 +451,29 @@ export default function Gateway() {
                     >
                       <Users className="w-4 h-4 text-[#cca000]" />
                       Portal Akun
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={cloudSigningIn}
+                      onClick={async () => {
+                        if (firebaseUser) {
+                          setShowAccountPortalModal(true);
+                          setActiveAccountTab("info");
+                        } else {
+                          await signInWithGoogle();
+                        }
+                      }}
+                      className="py-2.5 bg-[#000000]/70 hover:bg-[#141417] border border-[#27272a] hover:border-[#cca000]/45 text-slate-300 hover:text-[#f5cc00] rounded-xl font-bold text-[10.5px] uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-60"
+                    >
+                      {cloudSigningIn ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#f5cc00]" />
+                      ) : (
+                        <Cloud className={`w-3.5 h-3.5 ${firebaseUser ? "text-emerald-400" : "text-[#cca000]"}`} />
+                      )}
+                      {firebaseUser
+                        ? `Cloud Terhubung (${firebaseUser.email || "Google"})`
+                        : "Hubungkan Cloud (Google)"}
                     </button>
                   </div>
                 </motion.div>
@@ -681,6 +749,52 @@ export default function Gateway() {
                           <Check className="w-4 h-4 text-[#f5cc00] shrink-0" />
                           <span>Layar proyektor hanya menampilkan slide akun ini</span>
                         </div>
+                      </div>
+
+                      <div className="bg-[#000000] p-3.5 rounded-xl border border-[#27272a] space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <Cloud className={`w-4 h-4 shrink-0 ${firebaseUser ? "text-emerald-400" : "text-[#cca000]"}`} />
+                            <div className="min-w-0">
+                              <div className="text-[10px] font-black uppercase tracking-wider text-slate-100">
+                                Database Cloud (Firestore)
+                              </div>
+                              <div className="text-[10px] text-slate-400 truncate">
+                                {firebaseUser
+                                  ? firebaseUser.email || firebaseUser.displayName || "Terhubung"
+                                  : "Belum terhubung — data hanya di perangkat ini"}
+                              </div>
+                            </div>
+                          </div>
+                          {firebaseUser ? (
+                            <button
+                              type="button"
+                              onClick={() => signOutCloud()}
+                              className="px-2.5 py-1.5 bg-rose-500/10 hover:bg-rose-600/80 border border-rose-500/30 text-rose-300 hover:text-white rounded-lg text-[9.5px] font-bold uppercase tracking-wider flex items-center gap-1 cursor-pointer shrink-0"
+                            >
+                              <LogOut className="w-3 h-3" /> Keluar
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={cloudSigningIn}
+                              onClick={() => signInWithGoogle()}
+                              className="px-3 py-1.5 bg-[#f5cc00] hover:bg-[#ffd60a] text-[#000000] rounded-lg text-[9.5px] font-black uppercase tracking-wider flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-60"
+                            >
+                              {cloudSigningIn ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Cloud className="w-3 h-3" />
+                              )}
+                              Login Google
+                            </button>
+                          )}
+                        </div>
+                        {cloudAuthError && (
+                          <div className="text-[10px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg px-2.5 py-1.5">
+                            {cloudAuthError}
+                          </div>
+                        )}
                       </div>
 
                       {/* Action Buttons */}

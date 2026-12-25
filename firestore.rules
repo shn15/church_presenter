@@ -1,0 +1,444 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ------------------------------------------------------------------------
+    // Global Hardened Primitives
+    // ------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'primashn15@gmail.com'
+      );
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidBoundedStringList(data, field, maxItems, maxFirstLen) {
+      return !(field in data) || (
+        data[field] is list &&
+        data[field].size() <= maxItems &&
+        (data[field].size() == 0 || (data[field][0] is string && data[field][0].size() <= maxFirstLen))
+      );
+    }
+
+    function isValidStyleMap(data) {
+      return !('style' in data) || (data.style is map && data.style.size() <= 40);
+    }
+
+    function isValidBgUrl(url) {
+      return url is string && url.size() >= 1 && url.size() <= 2048 && url.matches('^(https?://|/).+');
+    }
+
+    function hasParentUser(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // ------------------------------------------------------------------------
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    // ------------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'displayName', 'churchName', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'displayName', 'churchName', 'role', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.churchName is string && data.churchName.size() >= 1 && data.churchName.size() <= 120 &&
+        data.role in ['operator', 'admin'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['ownerId', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'email', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChurchAccount(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'username', 'operatorPin', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'name', 'username', 'operatorPin', 'avatarColor', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.username is string && data.username.size() >= 1 && data.username.size() <= 64 && data.username.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.operatorPin is string && data.operatorPin.size() >= 1 && data.operatorPin.size() <= 32 &&
+        isOptionalString(data, 'avatarColor', 32) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSongDocument(data, userId) {
+      return data.keys().hasAll(['ownerId', 'accountId', 'title', 'verses', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'accountId', 'title', 'artist', 'verses', 'verseLabels', 'slideBackgrounds', 'style', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.accountId is string && isValidId(data.accountId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        isOptionalString(data, 'artist', 120) &&
+        data.verses is list && data.verses.size() <= 80 &&
+        (data.verses.size() == 0 || (data.verses[0] is string && data.verses[0].size() <= 4000)) &&
+        isValidBoundedStringList(data, 'verseLabels', 80, 64) &&
+        isValidBoundedStringList(data, 'slideBackgrounds', 80, 2048) &&
+        isValidStyleMap(data) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPresentationDocument(data, userId) {
+      return data.keys().hasAll(['ownerId', 'accountId', 'title', 'verses', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'accountId', 'title', 'artist', 'verses', 'verseLabels', 'slideBackgrounds', 'style', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.accountId is string && isValidId(data.accountId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        isOptionalString(data, 'artist', 120) &&
+        data.verses is list && data.verses.size() <= 100 &&
+        (data.verses.size() == 0 || (data.verses[0] is string && data.verses[0].size() <= 4000)) &&
+        isValidBoundedStringList(data, 'verseLabels', 100, 64) &&
+        isValidBoundedStringList(data, 'slideBackgrounds', 100, 2048) &&
+        isValidStyleMap(data) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidScheduleHeader(data, userId) {
+      return data.keys().hasAll(['ownerId', 'accountId', 'title', 'itemCount', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'accountId', 'title', 'itemCount', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.accountId is string && isValidId(data.accountId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.itemCount is number && data.itemCount >= 0 && data.itemCount <= 200 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidScheduleItemDoc(data, userId) {
+      return data.keys().hasAll(['ownerId', 'accountId', 'orderIndex', 'itemType', 'title', 'verses', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'accountId', 'orderIndex', 'itemType', 'songId', 'title', 'artist', 'verses', 'verseLabels', 'slideBackgrounds', 'style', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.accountId is string && isValidId(data.accountId) &&
+        data.orderIndex is number && data.orderIndex >= 0 && data.orderIndex <= 200 &&
+        data.itemType in ['song', 'bible', 'media', 'slide'] &&
+        isOptionalString(data, 'songId', 128) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        isOptionalString(data, 'artist', 120) &&
+        data.verses is list && data.verses.size() <= 100 &&
+        (data.verses.size() == 0 || (data.verses[0] is string && data.verses[0].size() <= 4000)) &&
+        isValidBoundedStringList(data, 'verseLabels', 100, 64) &&
+        isValidBoundedStringList(data, 'slideBackgrounds', 100, 2048) &&
+        isValidStyleMap(data) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCustomBibleMeta(data, userId) {
+      return data.keys().hasAll(['ownerId', 'accountId', 'name', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'accountId', 'name', 'bookNames', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.accountId is string && isValidId(data.accountId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        isValidBoundedStringList(data, 'bookNames', 80, 80) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCustomBibleChapter(data, userId) {
+      return data.keys().hasAll(['ownerId', 'book', 'chapter', 'verses', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'book', 'chapter', 'verses', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.book is string && data.book.size() >= 1 && data.book.size() <= 80 &&
+        data.chapter is number && data.chapter >= 1 && data.chapter <= 200 &&
+        data.verses is list && data.verses.size() <= 200 &&
+        (data.verses.size() == 0 || (data.verses[0] is string && data.verses[0].size() <= 3000)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBackgroundAsset(data, userId) {
+      return data.keys().hasAll(['ownerId', 'accountId', 'name', 'url', 'mediaKind', 'source', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'accountId', 'name', 'url', 'mediaKind', 'source', 'storagePath', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.accountId is string && isValidId(data.accountId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        isValidBgUrl(data.url) &&
+        data.mediaKind in ['image', 'video'] &&
+        data.source in ['url', 'storage', 'folder'] &&
+        isOptionalString(data, 'storagePath', 512) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // ------------------------------------------------------------------------
+    // Match Blocks
+    // ------------------------------------------------------------------------
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.ownerId == request.auth.uid);
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().role == 'operator' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'churchName', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // PII Isolation: private email/info strictly owner-only
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          docId == 'info' &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasParentUser(userId);
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          docId == 'info' &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(docId);
+      }
+
+      match /churchAccounts/{accountId} {
+        allow get: if isValidId(userId) && isValidId(accountId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(accountId) &&
+          isValidChurchAccount(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasParentUser(userId);
+        allow update: if isValidId(userId) &&
+          isValidId(accountId) &&
+          isValidChurchAccount(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            isAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'username', 'operatorPin', 'avatarColor', 'updatedAt']))
+          );
+        allow delete: if isValidId(userId) && isValidId(accountId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /songs/{songId} {
+        allow get: if isValidId(userId) && isValidId(songId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(songId) &&
+          isValidSongDocument(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasParentUser(userId);
+        allow update: if isValidId(userId) &&
+          isValidId(songId) &&
+          isValidSongDocument(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            isAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['accountId', 'title', 'artist', 'verses', 'verseLabels', 'slideBackgrounds', 'style', 'updatedAt']))
+          );
+        allow delete: if isValidId(userId) && isValidId(songId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /presentations/{presentationId} {
+        allow get: if isValidId(userId) && isValidId(presentationId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(presentationId) &&
+          isValidPresentationDocument(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasParentUser(userId);
+        allow update: if isValidId(userId) &&
+          isValidId(presentationId) &&
+          isValidPresentationDocument(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            isAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['accountId', 'title', 'artist', 'verses', 'verseLabels', 'slideBackgrounds', 'style', 'updatedAt']))
+          );
+        allow delete: if isValidId(userId) && isValidId(presentationId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /schedules/{scheduleId} {
+        allow get: if isValidId(userId) && isValidId(scheduleId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(scheduleId) &&
+          isValidScheduleHeader(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasParentUser(userId);
+        allow update: if isValidId(userId) &&
+          isValidId(scheduleId) &&
+          isValidScheduleHeader(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            isAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['accountId', 'title', 'itemCount', 'updatedAt']))
+          );
+        allow delete: if isValidId(userId) && isValidId(scheduleId) && (isOwner(userId) || isAdmin());
+
+        match /items/{itemId} {
+          allow get: if isValidId(userId) && isValidId(scheduleId) && isValidId(itemId) && (isOwner(userId) || isAdmin());
+          allow list: if (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+          allow create: if isOwner(userId) &&
+            isValidId(userId) &&
+            isValidId(scheduleId) &&
+            isValidId(itemId) &&
+            isValidScheduleItemDoc(incoming(), userId) &&
+            incoming().createdAt == request.time &&
+            incoming().updatedAt == request.time &&
+            exists(/databases/$(database)/documents/users/$(userId)/schedules/$(scheduleId));
+          allow update: if isValidId(userId) &&
+            isValidId(scheduleId) &&
+            isValidId(itemId) &&
+            isValidScheduleItemDoc(incoming(), userId) &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            (
+              isAdmin() ||
+              (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['accountId', 'orderIndex', 'itemType', 'songId', 'title', 'artist', 'verses', 'verseLabels', 'slideBackgrounds', 'style', 'updatedAt']))
+            );
+          allow delete: if isValidId(userId) && isValidId(scheduleId) && isValidId(itemId) && (isOwner(userId) || isAdmin());
+        }
+      }
+
+      match /customBibles/{bibleId} {
+        allow get: if isValidId(userId) && isValidId(bibleId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(bibleId) &&
+          isValidCustomBibleMeta(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasParentUser(userId);
+        allow update: if isValidId(userId) &&
+          isValidId(bibleId) &&
+          isValidCustomBibleMeta(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            isAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['accountId', 'name', 'bookNames', 'updatedAt']))
+          );
+        allow delete: if isValidId(userId) && isValidId(bibleId) && (isOwner(userId) || isAdmin());
+
+        match /chapters/{chapterKey} {
+          allow get: if isValidId(userId) && isValidId(bibleId) && isValidId(chapterKey) && (isOwner(userId) || isAdmin());
+          allow list: if (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+          allow create: if isOwner(userId) &&
+            isValidId(userId) &&
+            isValidId(bibleId) &&
+            isValidId(chapterKey) &&
+            isValidCustomBibleChapter(incoming(), userId) &&
+            incoming().createdAt == request.time &&
+            incoming().updatedAt == request.time &&
+            exists(/databases/$(database)/documents/users/$(userId)/customBibles/$(bibleId));
+          allow update: if isValidId(userId) &&
+            isValidId(bibleId) &&
+            isValidId(chapterKey) &&
+            isValidCustomBibleChapter(incoming(), userId) &&
+            incoming().ownerId == existing().ownerId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time &&
+            (
+              isAdmin() ||
+              (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['book', 'chapter', 'verses', 'updatedAt']))
+            );
+          allow delete: if isValidId(userId) && isValidId(bibleId) && isValidId(chapterKey) && (isOwner(userId) || isAdmin());
+        }
+      }
+
+      match /backgrounds/{bgId} {
+        allow get: if isValidId(userId) && isValidId(bgId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(bgId) &&
+          isValidBackgroundAsset(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasParentUser(userId);
+        allow update: if isValidId(userId) &&
+          isValidId(bgId) &&
+          isValidBackgroundAsset(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            isAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['accountId', 'name', 'url', 'mediaKind', 'source', 'storagePath', 'updatedAt']))
+          );
+        allow delete: if isValidId(userId) && isValidId(bgId) && (isOwner(userId) || isAdmin());
+      }
+    }
+  }
+}
